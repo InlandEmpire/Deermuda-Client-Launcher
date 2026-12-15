@@ -1,6 +1,6 @@
 [package]
 name = "deermuda-client-launcher"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Logs you in to a Deermuda server over an encrypted connection and starts your installed copy of The Endless Forest 3 already logged in; Restore puts every game file back byte for byte."

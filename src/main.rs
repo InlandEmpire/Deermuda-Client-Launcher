@@ -53,6 +53,11 @@ mod gui {
     const ID_LOGOUT: u16 = 116;
     const ID_LOGINSTATE: u16 = 117;
     const ID_LOG: u16 = 118;
+    const ID_FAWN: u16 = 119;
+    const ID_FAWNHELP: u16 = 120;
+
+    /// The "?" next to "Start as fawn": shown as a tooltip.
+    const FAWN_HELP: &str = "Only used the first time you log in with an account name the server doesn't know yet, when the server creates your account.\n\nTicked: your deer starts as a fawn. After the server's fawn time (30 days unless its operator changed it) it grows into an adult deer by itself.\n\nUnticked: your deer starts as an adult.\n\nAn account that already exists keeps its age: this box changes nothing for it. (Older servers ignore it and start everyone as an adult.)";
 
     // Plain Win32 values (kept local so the code does not depend on how a binding types them).
     const WM_APP_WORK: u32 = 0x8000 + 1; // WM_APP + 1
@@ -69,7 +74,23 @@ mod gui {
     const ES_PASSWORD: u32 = 0x0020;
     const BS_PUSHBUTTON: u32 = 0;
     const BS_DEFPUSHBUTTON: u32 = 1;
+    const BS_AUTOCHECKBOX: u32 = 3;
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
     const SS_LEFT: u32 = 0;
+    const SS_CENTER: u32 = 0x1;
+    const SS_NOTIFY: u32 = 0x100;
+    const SS_SUNKEN: u32 = 0x1000;
+    // tooltips (comctl32)
+    const TTS_ALWAYSTIP: u32 = 0x1;
+    const TTS_NOPREFIX: u32 = 0x2;
+    const TTF_IDISHWND: u32 = 0x1;
+    const TTF_SUBCLASS: u32 = 0x10;
+    const TTM_SETDELAYTIME: u32 = 0x0400 + 3;
+    const TTM_SETMAXTIPWIDTH: u32 = 0x0400 + 24;
+    const TTM_ADDTOOLW: u32 = 0x0400 + 50;
+    const TTDT_AUTOPOP: usize = 2;
+    const TTDT_INITIAL: usize = 3;
     const SS_ENDELLIPSIS: u32 = 0x4000;
     const SS_PATHELLIPSIS: u32 = 0x8000;
     const MB_OK: u32 = 0;
@@ -88,7 +109,7 @@ mod gui {
     /// Something to do again once the player has answered a question (trust this key?).
     #[derive(Clone)]
     enum Retry {
-        Login { name: String, pass: String },
+        Login { name: String, pass: String, fawn: bool },
         Play,
         SetSymbol(String),
     }
@@ -134,6 +155,8 @@ mod gui {
         symbol: HWND,
         account: HWND,
         password: HWND,
+        /// "Start as fawn (new accounts only)".
+        fawn: HWND,
         login_state: HWND,
         sym_result: HWND,
         status: HWND,
@@ -204,6 +227,10 @@ mod gui {
         Server::parse(&get_text(ui.server))
     }
 
+    fn is_checked(h: HWND) -> bool {
+        unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) == 1 }
+    }
+
     fn save_settings(ui: &Ui) {
         let s = Settings {
             install: get_text(ui.install).trim().to_string(),
@@ -211,6 +238,7 @@ mod gui {
             source_folder: ui.source_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             symbol: get_text(ui.symbol).trim().to_string(),
             account: get_text(ui.account).trim().to_string(),
+            start_as_fawn: is_checked(ui.fawn),
         };
         let _ = s.save();
     }
@@ -312,17 +340,20 @@ mod gui {
         }
     }
 
-    fn login_job(server: Server, name: String, pass: String) -> impl FnOnce() + Send + 'static {
-        move || match client::login(&server, &name, &pass) {
-            Ok(l) => {
+    fn login_job(server: Server, name: String, pass: String, fawn: bool) -> impl FnOnce() + Send + 'static {
+        move || match client::login(&server, &name, &pass, fawn) {
+            Ok((l, welcome)) => {
                 post(Msg::ClearPassword);
                 match session::save(&l) {
                     Ok(()) => worker_log(format!("Logged in as {} on {} (symbol {}). The launcher keeps a login token, never your password.", l.name, server.http_authority(), l.symbol)),
                     Err(e) => worker_log(format!("Logged in, but the login can't be saved on this PC ({e}): you will have to log in again next time.")),
                 }
+                if let Some(w) = welcome.describe(fawn) {
+                    worker_log(w);
+                }
                 post(Msg::LoginState(Some(l)));
             }
-            Err(p) => report_problem(&server, p, Retry::Login { name, pass }),
+            Err(p) => report_problem(&server, p, Retry::Login { name, pass, fawn }),
         }
     }
 
@@ -372,8 +403,8 @@ mod gui {
 
     fn run_retry(ui: &mut Ui, r: Retry) {
         match r {
-            Retry::Login { name, pass } => match server_of(ui) {
-                Ok(s) => start_job(ui, login_job(s, name, pass)),
+            Retry::Login { name, pass, fawn } => match server_of(ui) {
+                Ok(s) => start_job(ui, login_job(s, name, pass, fawn)),
                 Err(e) => append_log(ui.log, &format!("Server: {e}")),
             },
             Retry::Play => on_play(ui),
@@ -394,8 +425,9 @@ mod gui {
             return append_log(ui.log, "Enter your account name and password, then press Log in.");
         }
         save_settings(ui);
+        let fawn = is_checked(ui.fawn);
         append_log(ui.log, &format!("--- Log in to {} as {name} (encrypted)", server.http_authority()));
-        start_job(ui, login_job(server, name, pass));
+        start_job(ui, login_job(server, name, pass, fawn));
     }
 
     fn on_logout(ui: &mut Ui) {
@@ -742,6 +774,45 @@ mod gui {
         }
     }
 
+    /// A standard tooltip showing `text` while the mouse rests on any of `tools` (wrapped, shown for 30 s).
+    unsafe fn add_tooltip(owner: HWND, hinst: HINSTANCE, tools: &[HWND], text: &str, scale: f32) {
+        use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TTTOOLINFOW};
+        let icc = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_WIN95_CLASSES };
+        InitCommonControlsEx(&icc);
+        let tip = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w("tooltips_class32").as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            owner,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if tip.is_null() {
+            return;
+        }
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, (360.0 * scale) as LPARAM);
+        SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30_000);
+        SendMessageW(tip, TTM_SETDELAYTIME, TTDT_INITIAL, 150);
+        let mut wide = w(text);
+        for &t in tools {
+            let mut ti: TTTOOLINFOW = std::mem::zeroed();
+            ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = owner;
+            ti.uId = t as usize;
+            ti.hinst = hinst;
+            ti.lpszText = wide.as_mut_ptr();
+            // the tooltip keeps its own copy of the text
+            SendMessageW(tip, TTM_ADDTOOLW, 0, &ti as *const _ as LPARAM);
+        }
+    }
+
     unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16, font: HFONT, scale: f32) -> HWND {
         let s = |v: i32| (v as f32 * scale).round() as i32;
         let h = CreateWindowExW(ex, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE | style, s(x), s(y), s(cx), s(cy), parent, id as usize as HMENU, GetModuleHandleW(std::ptr::null()), std::ptr::null());
@@ -783,7 +854,7 @@ mod gui {
                 GetStockObject(DEFAULT_GUI_FONT) as HFONT
             };
 
-            let (cw, ch) = (560, 600);
+            let (cw, ch) = (560, 624);
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
@@ -812,25 +883,30 @@ mod gui {
             let login_b = c("BUTTON", "Log in", bt, 0, 452, 83, 96, 25, ID_LOGIN);
             let login_state = c("STATIC", "Not logged in.", st | SS_ENDELLIPSIS, 0, 105, 114, 340, 18, ID_LOGINSTATE);
             let logout_b = c("BUTTON", "Log out", bt, 0, 452, 111, 96, 24, ID_LOGOUT);
-            c("STATIC", "The password goes to the server encrypted, once. The launcher keeps a login token, never the password.", st, 0, 105, 136, 443, 32, 0);
+            let fawn_cb = c("BUTTON", "Start as fawn (new accounts only)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 105, 136, 232, 20, ID_FAWN);
+            let fawn_help = c("STATIC", "?", SS_CENTER | SS_NOTIFY | SS_SUNKEN, 0, 340, 137, 18, 18, ID_FAWNHELP);
+            c("STATIC", "The password goes to the server encrypted, once. The launcher keeps a login token, never the password.", st, 0, 105, 160, 443, 32, 0);
 
-            let play_b = c("BUTTON", "Play", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 105, 172, 180, 34, ID_PLAY);
-            c("STATIC", "Sets up the game for the server (once), then starts it logged in.", st, 0, 295, 172, 253, 34, 0);
+            let play_b = c("BUTTON", "Play", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 105, 196, 180, 34, ID_PLAY);
+            c("STATIC", "Sets up the game for the server (once), then starts it logged in.", st, 0, 295, 196, 253, 34, 0);
 
-            c("STATIC", "Symbol:", st, 0, 12, 222, 90, 18, 0);
-            let symbol_e = c("EDIT", "", ed, edge, 105, 219, 60, 23, ID_SYMBOL);
-            let setsym = c("BUTTON", "Set symbol", bt, 0, 172, 218, 96, 25, ID_SETSYM);
-            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2).", st, 0, 276, 222, 272, 18, 0);
-            let sym_result = c("STATIC", "", st, 0, 105, 247, 443, 32, ID_SYMRESULT);
+            c("STATIC", "Symbol:", st, 0, 12, 246, 90, 18, 0);
+            let symbol_e = c("EDIT", "", ed, edge, 105, 243, 60, 23, ID_SYMBOL);
+            let setsym = c("BUTTON", "Set symbol", bt, 0, 172, 242, 96, 25, ID_SETSYM);
+            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2).", st, 0, 276, 246, 272, 18, 0);
+            let sym_result = c("STATIC", "", st, 0, 105, 271, 443, 32, ID_SYMRESULT);
 
-            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 287, 430, 18, 0);
-            let restore = c("BUTTON", "Restore default", bt, 0, 446, 283, 102, 25, ID_RESTORE);
-            let refs = c("STATIC", "", st, 0, 12, 309, 330, 18, 0);
-            let folder = c("BUTTON", "Source folder...", bt, 0, 342, 312, 98, 24, ID_FOLDER);
-            let verify = c("BUTTON", "Verify", bt, 0, 446, 312, 102, 24, ID_VERIFY);
-            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 12, 331, 330, 18, 0);
+            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 311, 430, 18, 0);
+            let restore = c("BUTTON", "Restore default", bt, 0, 446, 307, 102, 25, ID_RESTORE);
+            let refs = c("STATIC", "", st, 0, 12, 333, 330, 18, 0);
+            let folder = c("BUTTON", "Source folder...", bt, 0, 342, 336, 98, 24, ID_FOLDER);
+            let verify = c("BUTTON", "Verify", bt, 0, 446, 336, 102, 24, ID_VERIFY);
+            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 12, 355, 330, 18, 0);
 
-            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 356, 536, 232, ID_LOG);
+            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 380, 536, 232, ID_LOG);
+
+            // The "?" (and the checkbox itself) explain "Start as fawn" in a tooltip.
+            add_tooltip(hwnd, hinst, &[fawn_help, fawn_cb], FAWN_HELP, scale);
 
             SendMessageW(symbol_e, EM_SETLIMITTEXT, 5, 0);
             SendMessageW(account_e, EM_SETLIMITTEXT, 64, 0);
@@ -851,6 +927,7 @@ mod gui {
             set_text(server_e, &s.server);
             set_text(symbol_e, &s.symbol);
             set_text(account_e, &s.account);
+            SendMessageW(fawn_cb, BM_SETCHECK, if s.start_as_fawn { 1 } else { 0 }, 0);
             let source_folder = (!s.source_folder.is_empty()).then(|| PathBuf::from(&s.source_folder));
 
             let mut ui = Ui {
@@ -861,6 +938,7 @@ mod gui {
                 symbol: symbol_e,
                 account: account_e,
                 password: password_e,
+                fawn: fawn_cb,
                 login_state,
                 sym_result,
                 status,
@@ -868,7 +946,7 @@ mod gui {
                 log,
                 play: play_b,
                 logout: logout_b,
-                buttons: vec![browse, restore, folder, verify, setsym, login_b],
+                buttons: vec![browse, restore, folder, verify, setsym, login_b, fawn_cb],
                 source_folder,
                 busy: false,
                 playing: false,

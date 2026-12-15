@@ -11,11 +11,11 @@ default** puts every game file it touched back to its exact original bytes.
 > Claude Code, directed and tested by a human. Treat it as you would any early-stage code: read it before you rely
 > on it.
 
-**Status: 0.5.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
-It needs a server running **Deermuda 0.6.0 or newer**. The login, the encrypted connection and the bridge are tested
-against a real Deermuda server on one PC, with a stand-in for the game; **Play has not yet been tried with the
-running game** (see "Not verified"). This program was called Deermuda-Client-Patcher (0.3-0.4) and tef-modder
-(0.1-0.2).
+**Status: 0.6.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
+It needs a server running **Deermuda 0.6.0 or newer** (**0.7.0** for "Start as fawn"). Play was tried with the real
+game against a real Deermuda server on one PC (on a copy of the game folder): the game starts logged in, connects,
+and a new account ticked "Start as fawn" is drawn as a fawn. This program was called Deermuda-Client-Patcher
+(0.3-0.4) and tef-modder (0.1-0.2).
 
 ## Using it
 1. Run `deermuda-client-launcher.exe`. It finds the game (its uninstall entry in the registry, then
@@ -25,7 +25,8 @@ running game** (see "Not verified"). This program was called Deermuda-Client-Pat
 3. **Account** and **Password**, then **Log in**. The first time you use a server, the launcher shows the server's key
    fingerprint (`SHA256:...`) and asks whether to trust it: if the operator published one, check that it is exactly
    the same. The launcher remembers the key, and from then on refuses any other key for that server (see "The
-   encrypted login").
+   encrypted login"). Logging in with a name the server doesn't know yet creates your account (if the server allows
+   it); **Start as fawn** decides how your deer begins (below).
 4. **Play**. The first time for a server, the launcher sets up the game for it. The game folder is in Program Files,
    so Windows denies access: the launcher shows the exact path and offers to restart itself as administrator (once
    per server; real Windows only). Then it starts the game, which logs in by itself.
@@ -41,6 +42,18 @@ by an older version` (Play updates it), plus `Original hosts the game still uses
 them). The **Originals** line says whether the game's four original startup files are on this PC: they are in the
 game's own download cache once the game has run online. On a fresh install, start the game once with an internet
 connection, close it, and press Play again; or use **Source folder...** to pick a folder on this PC that has them.
+
+### Start as fawn (new accounts only)
+On a Deermuda 0.7.0 server a new account's deer is a **fawn** for 30 days (the operator may choose another time, or
+none), then grows into an adult deer by itself. The checkbox under the login (on by default; the **?** next to it
+explains it when you rest the mouse on it) is your choice for a *new* account:
+- **ticked**: you start as a fawn;
+- **unticked**: you start as an adult.
+
+It only counts for the login that creates the account; an account that already exists keeps its age, whatever the
+box says. The log says what happened ("New account created: your deer starts as a fawn and grows into an adult deer
+in 30 more days", "Your deer is a fawn for 12 more days"). Older servers ignore the box and start every account as
+an adult. The game itself draws age 2 as a fawn and 4 as an adult; the server tells it which at every login.
 
 ### Symbol (pictogram)
 Your symbol is the pictogram other players see over your deer. A Deermuda server gives each account a random one;
@@ -154,8 +167,9 @@ raw Win32 via `windows-sys`.
 
 CLI (`SERVER` = host or IPv4, optionally `:port`): `deermuda-client-launcher-cli detect | status <dir> | verify
 <dir> | apply <dir> --server SERVER | restore <dir> | trust --server SERVER [--fingerprint SHA256:...] | login
---server SERVER --name ACCOUNT | logout | whoami | set-symbol --server SERVER --symbol SYMBOL | play <dir> --server
-SERVER [--no-auto-login] | bridge --server SERVER`. `login` reads the password from the first line of standard input.
+--server SERVER --name ACCOUNT [--no-fawn] | logout | whoami | set-symbol --server SERVER --symbol SYMBOL | play <dir>
+--server SERVER [--no-auto-login] | bridge --server SERVER`. `login` reads the password from the first line of standard
+input; a new account starts as a fawn unless `--no-fawn`.
 Developer commands: `roundtrip`, `scan`, `gen-table`, `prefs`. Set `DEERMUDA_LAUNCHER_HOME` to keep the launcher's
 files in another folder (tests).
 
@@ -165,9 +179,12 @@ Wine lacks (no .NET, no WebView, no DWM) and detects Wine to skip the UAC elevat
 The saved login uses DPAPI, which Wine provides.
 
 ## Not verified / known limits
-- **Play with the running game**: that the game logs in by itself from the saved login, and that every web request
-  it makes (login, the download cache's checks, spell saving) goes through the bridge as the tests expect. Tested
-  with a stand-in game program and with requests shaped like the game's, against a real Deermuda server.
+- **Play with the running game** was tried on a copy of the game folder (not in Program Files): it starts logged in,
+  connects, and the login goes through the bridge. Spell saving through the bridge and a long session were not
+  watched.
+- The fawn checked in the game: a new account with "Start as fawn" is drawn as a fawn, one without as an adult (same
+  place, same camera). Growing up after the fawn time was checked on the server (the login then says age 4), not
+  by waiting 30 days in the game.
 - Running the game elevated (after the launcher restarted itself as administrator, the game runs elevated too and
   reads the real preferences file rather than the VirtualStore copy; the launcher sets both).
 - Other Windows versions and other copies of 3.41 (a file that differs from the known original is refused).

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub install: String,
     pub server: String,
@@ -12,6 +12,15 @@ pub struct Settings {
     pub symbol: String,
     /// The account name last used (the password is never saved).
     pub account: String,
+    /// "Start as fawn (new accounts only)": sent with a password login; the server uses it only when that login
+    /// creates the account. On by default, like the server's own default.
+    pub start_as_fawn: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { install: String::new(), server: String::new(), source_folder: String::new(), symbol: String::new(), account: String::new(), start_as_fawn: true }
+    }
 }
 
 /// The app's folder in `%APPDATA%` (`DEERMUDA_LAUNCHER_HOME` instead, for tests).
@@ -49,6 +58,7 @@ impl Settings {
                 "source_folder" => s.source_folder = v,
                 "symbol" => s.symbol = v,
                 "account" => s.account = v,
+                "start_as_fawn" => s.start_as_fawn = v != "0",
                 _ => {}
             }
         }
@@ -58,12 +68,13 @@ impl Settings {
     pub fn render(&self) -> String {
         let clean = |v: &str| v.replace(['\r', '\n'], " ");
         format!(
-            "install={}\nserver={}\nsource_folder={}\nsymbol={}\naccount={}\n",
+            "install={}\nserver={}\nsource_folder={}\nsymbol={}\naccount={}\nstart_as_fawn={}\n",
             clean(&self.install),
             clean(&self.server),
             clean(&self.source_folder),
             clean(&self.symbol),
-            clean(&self.account)
+            clean(&self.account),
+            if self.start_as_fawn { 1 } else { 0 }
         )
     }
 
@@ -86,8 +97,11 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "2AQet".into(), account: "Deer Fawn".into() };
+        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "2AQet".into(), account: "Deer Fawn".into(), start_as_fawn: false };
         assert_eq!(Settings::parse(&s.render()), s);
+        assert_eq!(Settings::parse(&Settings { start_as_fawn: true, ..s.clone() }.render()).start_as_fawn, true);
+        // settings from before 0.6.0 (no such line): on, like the server's default
+        assert!(Settings::parse("install=C:\\g\nserver=h\n").start_as_fawn);
         assert!(!s.render().contains("pass"), "no password is ever written");
         // an old settings file with the removed `offline` key still loads
         assert_eq!(Settings::parse("install=C:\\g\noffline=0\nserver=h\n").server, "h");

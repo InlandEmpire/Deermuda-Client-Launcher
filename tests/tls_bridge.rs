@@ -48,6 +48,11 @@ fn route(first: &str, body: &str) -> (&'static str, String) {
         ["POST", "/deermuda/session"] => match (form(body, "name").as_deref(), form(body, "pass"), form(body, "token")) {
             (Some("Deer"), Some(p), _) if p == PASSWORD => ("200 OK", login),
             (Some("Deer"), _, Some(t)) if t == TOKEN => ("200 OK", login),
+            // like Deermuda 0.7.0 registering a new name: a fawn for 30 days if the launcher asked for one
+            (Some("Newbie"), Some(p), _) if p == PASSWORD => {
+                let fawn = if form(body, "fawn").as_deref() == Some("1") { "fawn_days=30\n" } else { "" };
+                ("200 OK", format!("token={TOKEN}\nname=Newbie\nsymbol=CSgv\ncreated=1\n{fawn}"))
+            }
             (_, _, Some(_)) => ("403 Forbidden", "Your launcher login has ended. Log in again.".into()),
             _ => ("403 Forbidden", "Wrong password.".into()),
         },
@@ -160,14 +165,15 @@ fn trust_then_login_check_and_logout() {
     home();
     let s = stand_in();
     // nothing goes to a server whose key isn't trusted
-    assert_eq!(client::login(&s.server, "Deer", PASSWORD), Err(Problem::Untrusted));
+    assert_eq!(client::login(&s.server, "Deer", PASSWORD, true), Err(Problem::Untrusted));
     assert_eq!(tls::probe(&s.server, T).unwrap(), s.fingerprint);
     assert!(seen(&s).is_empty(), "the probe sends no request");
     trust::set(&s.server, &s.fingerprint).unwrap();
     assert_eq!(trust::get(&s.server).as_deref(), Some(s.fingerprint.as_str()));
     // wrong password, then the right one
-    assert_eq!(client::login(&s.server, "Deer", "wrong"), Err(Problem::Refused("Wrong password.".into())));
-    let l = client::login(&s.server, "Deer", PASSWORD).unwrap();
+    assert_eq!(client::login(&s.server, "Deer", "wrong", true), Err(Problem::Refused("Wrong password.".into())));
+    let (l, welcome) = client::login(&s.server, "Deer", PASSWORD, true).unwrap();
+    assert_eq!(welcome, client::Welcome::default(), "an existing account on a server that says nothing more");
     assert_eq!((l.name.as_str(), l.symbol.as_str(), l.token.as_str()), ("Deer", "AQet", TOKEN));
     assert_eq!(l.server, trust::key_of(&s.server));
     assert!(!format!("{l:?}").contains(TOKEN), "Debug hides the token");
@@ -184,13 +190,32 @@ fn trust_then_login_check_and_logout() {
 }
 
 #[test]
+fn start_as_fawn_is_sent_with_the_login() {
+    home();
+    let s = stand_in();
+    trust::set(&s.server, &s.fingerprint).unwrap();
+    // ticked: the server makes the new account a fawn and says so
+    let (l, w) = client::login(&s.server, "Newbie", PASSWORD, true).unwrap();
+    assert_eq!((l.name.as_str(), w), ("Newbie", client::Welcome { created: true, fawn_days: Some(30) }));
+    assert!(w.describe(true).unwrap().contains("starts as a fawn"));
+    // unticked: an adult
+    let (_, w) = client::login(&s.server, "Newbie", PASSWORD, false).unwrap();
+    assert_eq!(w, client::Welcome { created: true, fawn_days: None });
+    assert_eq!(w.describe(false).unwrap(), "New account created: your deer starts as an adult.");
+    // the choice went with the password (encrypted), and nowhere else
+    let reqs = seen(&s);
+    assert!(reqs[0].ends_with(&format!("name=Newbie&pass={PASSWORD}&fawn=1")), "{reqs:#?}");
+    assert!(reqs[1].ends_with(&format!("name=Newbie&pass={PASSWORD}&fawn=0")), "{reqs:#?}");
+}
+
+#[test]
 fn a_different_key_is_refused_before_anything_is_sent() {
     home();
     let real = stand_in();
     let imposter = stand_in();
     // the player trusted the real server's key; the imposter answers on the address
     trust::set(&imposter.server, &real.fingerprint).unwrap();
-    match client::login(&imposter.server, "Deer", PASSWORD) {
+    match client::login(&imposter.server, "Deer", PASSWORD, true) {
         Err(Problem::Connect(ConnectError::KeyChanged { trusted, seen })) => {
             assert_eq!(trusted, real.fingerprint);
             assert_eq!(seen, imposter.fingerprint);
@@ -305,7 +330,7 @@ fn play_starts_the_game_logged_in_with_the_bridge() {
     assert!(session::load().is_none());
 
     // logged in: the game starts and its login request goes through the bridge with the token
-    session::save(&client::login(&s.server, "Deer", PASSWORD).unwrap()).unwrap();
+    session::save(&client::login(&s.server, "Deer", PASSWORD, true).unwrap().0).unwrap();
     let curl = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default()).join("System32\\curl.exe");
     let script = if curl.is_file() {
         let port = o.bridge_addr.unwrap().port();

@@ -33,6 +33,12 @@ CLAUDE.local.md
 
 # ---- App settings written at run time ----
 settings.ini
+# login token (DPAPI-encrypted) and pinned server keys; normally in the settings folder, never in the repo
+login.dat
+trusted-servers.txt
+# private keys from a local test server
+*.key
+*.pem
 
 # ---- Editors / IDEs ----
 .vscode/

@@ -4,6 +4,19 @@ Versions follow [semantic versioning](https://semver.org/) (0.x: minor = behavio
 The version is set in `Cargo.toml` only; the window title, `deermuda-client-launcher-cli --version` and the exe
 manifest take it from there.
 
+## 0.6.0 - 2026-12-15
+- **Start as fawn (new accounts only)**: a checkbox under the login, on by default and remembered, with a **?** that
+  explains it in a tooltip. Ticked, a new account's deer starts as a fawn and grows into an adult after the server's
+  fawn time (30 days by default); unticked, it starts as an adult. Sent with the password login (`fawn=1|0`, over the
+  encrypted connection); the server uses it only when that login creates the account. Needs Deermuda 0.7.0 (older
+  servers ignore it: everyone starts as an adult).
+- The log says what the server did: "New account created: your deer starts as a fawn ... in 30 more days", "... as an
+  adult", or "Your deer is a fawn for N more days" at later logins.
+- CLI: `login ... --no-fawn`.
+- **Fix: Play started the game without its project file** (`ForestViewer.exe` alone), so the viewer could show an
+  "Open Quest3D file" dialog instead of the game. It now runs `ForestViewer.exe Q3DStart.q3d` from the game folder,
+  like the game's own shortcut. Found while testing Play with the real game.
+
 ## 0.5.0 - 2026-12-02
 Now **Deermuda-Client-Launcher** (was Deermuda-Client-Patcher): `deermuda-client-launcher.exe` and
 `deermuda-client-launcher-cli.exe`, settings in `%APPDATA%\Deermuda-Client-Launcher` (the old settings are read once).

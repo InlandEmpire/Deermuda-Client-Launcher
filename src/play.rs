@@ -116,6 +116,9 @@ pub fn ensure_patched(o: &Options, log: &mut dyn FnMut(String)) -> Result<(), Pl
     }
 }
 
+/// The project the viewer runs, given relative to the game folder (the working directory), like the shortcut.
+pub const GAME_PROJECT: &str = "Q3DStart.q3d";
+
 fn exe_of(o: &Options) -> PathBuf {
     o.exe.clone().unwrap_or_else(|| o.install.join("ForestViewer.exe"))
 }
@@ -149,7 +152,14 @@ pub fn play(o: &Options, log: Log) -> Result<(), PlayError> {
     log(format!("Bridge ready on {} (encrypted to {}).", b.addr, o.server.http_authority()));
     let exe = exe_of(o);
     let dir = o.exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| o.install.clone());
-    let mut child = std::process::Command::new(&exe).current_dir(&dir).spawn().map_err(|e| PlayError::Failed(format!("can't start {}: {e}", exe.display())))?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    if o.exe.is_none() {
+        // Exactly what the game's own Start-menu shortcut runs. Without it the viewer may show an "Open Quest3D
+        // file" dialog instead of the game; with an absolute path it was seen to crash after a minute.
+        cmd.arg(GAME_PROJECT);
+    }
+    let mut child = cmd.spawn().map_err(|e| PlayError::Failed(format!("can't start {}: {e}", exe.display())))?;
     log("The game is starting. Keep the launcher open while you play.".into());
     let _ = child.wait();
     // the game may hand over to another of its processes: keep the bridge while any runs

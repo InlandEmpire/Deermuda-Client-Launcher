@@ -72,15 +72,45 @@ fn parse_login(server: &Server, text: &str) -> Option<Login> {
     ok.then(|| Login { server: crate::trust::key_of(server), name, symbol, token })
 }
 
+/// What the server said about the account at a password login (Deermuda 0.7.0 and newer; older servers say neither).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Welcome {
+    /// This login made the account.
+    pub created: bool,
+    /// The deer is a fawn for this many more days.
+    pub fawn_days: Option<u32>,
+}
+
+impl Welcome {
+    /// One line for the log. `asked_fawn`: the "Start as fawn" choice that was sent.
+    pub fn describe(&self, asked_fawn: bool) -> Option<String> {
+        let days = |d: u32| if d == 1 { "1 more day".to_string() } else { format!("{d} more days") };
+        match (self.created, self.fawn_days) {
+            (true, Some(d)) => Some(format!("New account created: your deer starts as a fawn and grows into an adult deer in {}.", days(d))),
+            (true, None) if asked_fawn => Some("New account created as an adult deer: this server doesn't start new accounts as fawns.".into()),
+            (true, None) => Some("New account created: your deer starts as an adult.".into()),
+            (false, Some(d)) => Some(format!("Your deer is a fawn for {}.", days(d))),
+            (false, None) => None,
+        }
+    }
+}
+
+fn parse_welcome(text: &str) -> Welcome {
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(|v| v.trim());
+    Welcome { created: get("created") == Some("1"), fawn_days: get("fawn_days").and_then(|v| v.parse().ok()).filter(|&d| d > 0 && d <= 3650) }
+}
+
 /// Log in with the password: returns the login to keep (with its token). Never registers a new account unless the
-/// server allows registration.
-pub fn login(server: &Server, name: &str, password: &str) -> Result<Login, Problem> {
+/// server allows registration. `start_as_fawn`: the player's choice for a new account (the server uses it only if
+/// this login creates the account).
+pub fn login(server: &Server, name: &str, password: &str, start_as_fawn: bool) -> Result<(Login, Welcome), Problem> {
     if name.trim().is_empty() || password.is_empty() {
         return Err(Problem::Refused("Enter your account name and password.".into()));
     }
-    let r = call(server, SESSION_PATH, &format!("name={}&pass={}", form_encode(name.trim()), form_encode(password)))?;
+    let body = format!("name={}&pass={}&fawn={}", form_encode(name.trim()), form_encode(password), if start_as_fawn { 1 } else { 0 });
+    let r = call(server, SESSION_PATH, &body)?;
     match r.status {
-        200 => parse_login(server, &r.text).ok_or_else(|| Problem::Refused("The server's answer to the login was not understood.".into())),
+        200 => parse_login(server, &r.text).map(|l| (l, parse_welcome(&r.text))).ok_or_else(|| Problem::Refused("The server's answer to the login was not understood.".into())),
         _ => Err(Problem::Refused(refused(&r))),
     }
 }
@@ -134,5 +164,24 @@ mod tests {
         assert!(parse_login(&s, "token=dmt_a&b\nname=Deer\n").is_none(), "token characters");
         assert!(parse_login(&s, "Wrong password.\n").is_none());
         assert!(parse_login(&s, "token=dmt_1\nname=\nsymbol=AQet\n").is_none());
+        // Deermuda 0.7.0's extra lines don't disturb the login
+        assert_eq!(parse_login(&s, "token=dmt_ab12\nname=Deer\nsymbol=AQet\ncreated=1\nfawn_days=30\n").unwrap().symbol, "AQet");
+    }
+
+    #[test]
+    fn welcome_lines() {
+        let w = |t: &str| parse_welcome(t);
+        assert_eq!(w("token=dmt_1\nname=D\nsymbol=AQet\ncreated=1\nfawn_days=30\n"), Welcome { created: true, fawn_days: Some(30) });
+        assert_eq!(w("token=dmt_1\nname=D\nsymbol=AQet\r\nfawn_days=3\r\n"), Welcome { created: false, fawn_days: Some(3) });
+        assert_eq!(w("token=dmt_1\nname=D\nsymbol=AQet\n"), Welcome::default(), "an older server");
+        assert_eq!(w("created=yes\nfawn_days=-4\n"), Welcome::default());
+        assert_eq!(w("fawn_days=0\n").fawn_days, None);
+        // what the log says
+        let new_fawn = Welcome { created: true, fawn_days: Some(30) };
+        assert!(new_fawn.describe(true).unwrap().contains("fawn") && new_fawn.describe(true).unwrap().contains("30 more days"));
+        assert!(Welcome { created: true, fawn_days: None }.describe(true).unwrap().contains("doesn't start new accounts as fawns"));
+        assert_eq!(Welcome { created: true, fawn_days: None }.describe(false).unwrap(), "New account created: your deer starts as an adult.");
+        assert_eq!(Welcome { created: false, fawn_days: Some(1) }.describe(false).unwrap(), "Your deer is a fawn for 1 more day.");
+        assert_eq!(Welcome::default().describe(true), None);
     }
 }

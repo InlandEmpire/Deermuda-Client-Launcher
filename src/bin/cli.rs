@@ -19,7 +19,9 @@ const USAGE: &str = "deermuda-client-launcher-cli <command>        (SERVER = hos
   trust    --server SERVER [--fingerprint SHA256:...]
                                           show the server's key; with --fingerprint (as the operator published
                                           it), trust it if it is the one the server has
-  login    --server SERVER --name ACCOUNT reads the password from the first line of stdin; keeps only the token
+  login    --server SERVER --name ACCOUNT [--no-fawn]
+                                          reads the password from the first line of stdin; keeps only the token.
+                                          A new account starts as a fawn unless --no-fawn (existing ones: no effect)
   logout   --server SERVER
   whoami   --server SERVER                check the saved login with the server
   set-symbol --server SERVER --symbol SYMBOL
@@ -137,9 +139,13 @@ fn main() -> ExitCode {
             let server = server_arg(&args)?;
             let name = arg_value(&args, "--name").ok_or("--name is required")?;
             let pass = stdin_password(&name)?;
-            let l = client::login(&server, &name, &pass).map_err(|e| e.to_string())?;
+            let fawn = !args.iter().any(|a| a == "--no-fawn");
+            let (l, welcome) = client::login(&server, &name, &pass, fawn).map_err(|e| e.to_string())?;
             session::save(&l).map_err(|e| format!("logged in, but the login can't be saved: {e}"))?;
             println!("logged in as {} (symbol {})", l.name, l.symbol);
+            if let Some(w) = welcome.describe(fawn) {
+                println!("{w}");
+            }
             Ok(())
         })(),
         "logout" => (|| {
