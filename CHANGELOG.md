@@ -4,6 +4,21 @@ Versions follow [semantic versioning](https://semver.org/) (0.x: minor = behavio
 The version is set in `Cargo.toml` only; the window title, `deermuda-client-launcher-cli --version` and the exe
 manifest take it from there.
 
+## 0.7.0 - 2026-12-15
+- **The launcher follows the Windows theme**: dark when Windows' app mode is dark, light otherwise, with the colours
+  of Windows 11's own apps. The title bar, the log's scroll bar, the "?" tooltip and right-click menus follow too.
+- **Your accent colour** (Settings > Personalization > Colors) where Windows 11 uses it: the Play button, the ticked
+  "Start as fawn" box and the field you're typing in. Like Windows, a lighter shade of it in dark mode and a darker
+  one in light mode, with black or white text, whichever reads better.
+- Switching dark/light mode, the accent colour or high contrast while the launcher is open changes it at once.
+  **High contrast** uses your high-contrast colours, and Windows draws the buttons itself.
+- New look for the controls: text fields and buttons with rounded corners, the field you're typing in underlined in
+  the accent colour, explanations in a softer text colour, a keyboard focus ring after you use Tab.
+- `DEERMUDA_LAUNCHER_THEME=dark` or `light` overrides the Windows setting (for screenshots and tests).
+- **Fix: the "?" tooltip was about twice as wide as meant on high-DPI screens** (Windows 11 scales the tooltip's
+  wrapping width itself). The launcher now breaks the lines itself.
+- Only reads the Windows settings (`AppsUseLightTheme`, `AccentPalette`); nothing is written.
+
 ## 0.6.0 - 2026-12-15
 - **Start as fawn (new accounts only)**: a checkbox under the login, on by default and remembered, with a **?** that
   explains it in a tooltip. Ticked, a new account's deer starts as a fawn and grows into an adult after the server's

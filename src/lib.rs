@@ -22,9 +22,11 @@ pub mod settings;
 pub mod sources;
 pub mod symbol;
 pub mod table;
+pub mod theme;
 pub mod tls;
 pub mod trust;
 pub mod util;
+pub mod wrap;
 
 pub use patcher::{apply, restore, status, verify};
 pub use rules::{Config, Server};

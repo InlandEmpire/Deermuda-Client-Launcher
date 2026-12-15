@@ -22,17 +22,19 @@ mod gui {
     use deermuda_launcher::session::{self, Login};
     use deermuda_launcher::settings::Settings;
     use deermuda_launcher::symbol::{self, SymbolCheck};
+    use deermuda_launcher::theme::{self, Palette, Rgb};
     use deermuda_launcher::tls::ConnectError;
     use deermuda_launcher::{install, sources, trust, TARGETS};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    use windows_sys::Win32::UI::Controls::{SetWindowTheme, DRAWITEMSTRUCT, NMCUSTOMDRAW, NMHDR};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -78,9 +80,7 @@ mod gui {
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
     const SS_LEFT: u32 = 0;
-    const SS_CENTER: u32 = 0x1;
     const SS_NOTIFY: u32 = 0x100;
-    const SS_SUNKEN: u32 = 0x1000;
     // tooltips (comctl32)
     const TTS_ALWAYSTIP: u32 = 0x1;
     const TTS_NOPREFIX: u32 = 0x2;
@@ -91,6 +91,29 @@ mod gui {
     const TTM_ADDTOOLW: u32 = 0x0400 + 50;
     const TTDT_AUTOPOP: usize = 2;
     const TTDT_INITIAL: usize = 3;
+    /// The tooltip's lines are at most this wide (px at 96 dpi).
+    const TIP_WIDTH: i32 = 360;
+    // painting with the user's theme
+    const EN_SETFOCUS: u32 = 0x0100;
+    const EM_SETMARGINS: u32 = 0x00D3;
+    const EC_LEFTMARGIN: usize = 0x1;
+    const EC_RIGHTMARGIN: usize = 0x2;
+    const SS_OWNERDRAW: u32 = 0xD;
+    const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
+    const CDDS_PREPAINT: u32 = 0x1;
+    const CDRF_DODEFAULT: LRESULT = 0x0;
+    const CDRF_SKIPDEFAULT: LRESULT = 0x4;
+    const CDIS_SELECTED: u32 = 0x1;
+    const CDIS_DISABLED: u32 = 0x4;
+    const CDIS_HOT: u32 = 0x40;
+    const BM_GETSTATE: u32 = 0x00F2;
+    const BST_PUSHED: LRESULT = 0x4;
+    const BST_HOT: LRESULT = 0x200;
+    const WM_QUERYUISTATE_: u32 = 0x0129;
+    const UISF_HIDEFOCUS: LRESULT = 0x1;
+    const WM_DWMCOLORIZATIONCOLORCHANGED_: u32 = 0x0320;
+    /// Reads the theme once more shortly after Windows announced a change (it may write the accent palette late).
+    const THEME_TIMER: usize = 7;
     const SS_ENDELLIPSIS: u32 = 0x4000;
     const SS_PATHELLIPSIS: u32 = 0x8000;
     const MB_OK: u32 = 0;
@@ -176,6 +199,386 @@ mod gui {
     thread_local! {
         static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
         static LOG_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The colours in use and their brushes (replaced when Windows' theme or accent changes).
+    #[derive(Clone, Copy)]
+    struct Look {
+        pal: Palette,
+        window: HBRUSH,
+        field: HBRUSH,
+        field_focused: HBRUSH,
+    }
+
+    /// A text field: the edit control sits inside a frame the window paints (rounded, with Windows 11's underline).
+    #[derive(Clone, Copy)]
+    struct Field {
+        edit: usize,
+        frame: RECT,
+        underline: bool,
+    }
+
+    /// Controls the window paints itself (through custom draw, so they stay real buttons and checkboxes).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Painted {
+        Button,
+        /// Play: in the accent colour.
+        Primary,
+        Check,
+    }
+
+    // Everything here is only touched by the window's own thread; read while painting, so kept out of `UI` (which
+    // a handler may be holding when the controls ask how to paint).
+    thread_local! {
+        static LOOK: Cell<Option<Look>> = const { Cell::new(None) };
+        static FIELDS: RefCell<Vec<Field>> = const { RefCell::new(Vec::new()) };
+        static HINTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        static PAINTED: RefCell<Vec<(usize, Painted)>> = const { RefCell::new(Vec::new()) };
+        static TIP: Cell<usize> = const { Cell::new(0) };
+        /// The "?" next to "Start as fawn".
+        static HELP: Cell<usize> = const { Cell::new(0) };
+        static FONT: Cell<usize> = const { Cell::new(0) };
+        static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    }
+
+    fn look() -> Option<Look> {
+        LOOK.with(|l| l.get())
+    }
+
+    /// Logical pixels (96 dpi) to device pixels.
+    fn px(v: i32) -> i32 {
+        (v as f32 * SCALE.with(|s| s.get())).round() as i32
+    }
+
+    fn painted_kind(h: HWND) -> Option<Painted> {
+        PAINTED.with(|p| p.borrow().iter().find(|(c, _)| *c == h as usize).map(|(_, k)| *k))
+    }
+
+    /// The Windows build number (0 if unknown), from ntdll (GetVersionEx lies to programs without a manifest entry).
+    fn os_build() -> u32 {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            size: u32,
+            major: u32,
+            minor: u32,
+            build: u32,
+            platform: u32,
+            csd: [u16; 128],
+        }
+        unsafe {
+            let ntdll = GetModuleHandleW(w("ntdll.dll").as_ptr());
+            if ntdll.is_null() {
+                return 0;
+            }
+            let Some(f) = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr() as *const u8) else { return 0 };
+            let f: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 = std::mem::transmute(f);
+            let mut v: OsVersionInfoW = std::mem::zeroed();
+            v.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+            if f(&mut v) == 0 {
+                v.build
+            } else {
+                0
+            }
+        }
+    }
+
+    /// A Windows DLL (already loaded, or loaded from System32 only).
+    unsafe fn system_dll(name: &str) -> HMODULE {
+        let n = w(name);
+        let m = GetModuleHandleW(n.as_ptr());
+        if !m.is_null() {
+            return m;
+        }
+        LoadLibraryExW(n.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+
+    /// The parts Windows draws itself in dark or light like the rest: the title bar, the log's scroll bar, the
+    /// tooltip and right-click menus. The title bar through DWM (documented, Windows 10 1809 and later). Scroll bars
+    /// and menus through uxtheme's dark-mode switches, which Windows exports by number only (since 1903; Notepad++ and
+    /// many other programs use them): called only on Windows versions that have them, never under Wine.
+    unsafe fn theme_native_parts(hwnd: HWND, p: &Palette) {
+        let dark = p.dark && !p.high_contrast;
+        let build = os_build();
+        if build >= 17763 {
+            let dwm = system_dll("dwmapi.dll");
+            if !dwm.is_null() {
+                if let Some(f) = GetProcAddress(dwm, c"DwmSetWindowAttribute".as_ptr() as *const u8) {
+                    let f: unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32 = std::mem::transmute(f);
+                    let v: i32 = dark as i32;
+                    // DWMWA_USE_IMMERSIVE_DARK_MODE: 20 since Windows 10 20H1, 19 before.
+                    if f(hwnd, 20, &v as *const i32 as *const c_void, 4) != 0 {
+                        f(hwnd, 19, &v as *const i32 as *const c_void, 4);
+                    }
+                }
+            }
+        }
+        let edits: Vec<usize> = FIELDS.with(|f| f.borrow().iter().map(|x| x.edit).collect());
+        if build >= 18362 && !install::is_wine() {
+            let ux = system_dll("uxtheme.dll");
+            if !ux.is_null() {
+                // 135: SetPreferredAppMode (2 = dark, 3 = light, 0 = Windows decides, for high contrast).
+                if let Some(f) = GetProcAddress(ux, 135usize as *const u8) {
+                    let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+                    f(if p.high_contrast {
+                        0
+                    } else if dark {
+                        2
+                    } else {
+                        3
+                    });
+                }
+                // 133: AllowDarkModeForWindow.
+                if let Some(f) = GetProcAddress(ux, 133usize as *const u8) {
+                    let f: unsafe extern "system" fn(HWND, bool) -> u8 = std::mem::transmute(f);
+                    f(hwnd, dark);
+                    for e in &edits {
+                        f(*e as HWND, dark);
+                    }
+                }
+                // 136: FlushMenuThemes.
+                if let Some(f) = GetProcAddress(ux, 136usize as *const u8) {
+                    let f: unsafe extern "system" fn() = std::mem::transmute(f);
+                    f();
+                }
+            }
+        }
+        let name = if p.high_contrast {
+            None
+        } else if dark {
+            Some(w("DarkMode_Explorer"))
+        } else {
+            Some(w("Explorer"))
+        };
+        let name_ptr = name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+        let log = LOG_HWND.with(|c| c.get()) as HWND;
+        if !log.is_null() {
+            SetWindowTheme(log, name_ptr, std::ptr::null());
+        }
+        let tip = TIP.with(|c| c.get()) as HWND;
+        if !tip.is_null() {
+            SetWindowTheme(tip, if dark { name_ptr } else { std::ptr::null() }, std::ptr::null());
+        }
+    }
+
+    /// Read Windows' theme and accent colour and repaint everything with them: at start, and whenever the user
+    /// changes them (dark/light mode, accent colour, high contrast).
+    unsafe fn apply_theme(hwnd: HWND) {
+        let pal = theme::current();
+        let old = look();
+        if old.map(|o| o.pal) == Some(pal) {
+            return;
+        }
+        let brush = |c: Rgb| CreateSolidBrush(c.colorref());
+        LOOK.with(|l| l.set(Some(Look { pal, window: brush(pal.window), field: brush(pal.field), field_focused: brush(pal.field_focused) })));
+        if let Some(o) = old {
+            DeleteObject(o.window as HGDIOBJ);
+            DeleteObject(o.field as HGDIOBJ);
+            DeleteObject(o.field_focused as HGDIOBJ);
+        }
+        theme_native_parts(hwnd, &pal);
+        RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    }
+
+    unsafe fn solid(hdc: HDC, r: &RECT, c: Rgb) {
+        let b = CreateSolidBrush(c.colorref());
+        FillRect(hdc, r, b);
+        DeleteObject(b as HGDIOBJ);
+    }
+
+    /// A rectangle with Windows 11's 4 px rounded corners: filled with `fill` (None: only the outline), outlined
+    /// `width` px wide with `border`, all inside `r`.
+    unsafe fn rounded(hdc: HDC, r: &RECT, fill: Option<Rgb>, border: Rgb, width: i32) {
+        let pen = CreatePen(PS_INSIDEFRAME, width, border.colorref());
+        let brush = match fill {
+            Some(c) => CreateSolidBrush(c.colorref()),
+            None => GetStockObject(NULL_BRUSH) as HBRUSH,
+        };
+        let op = SelectObject(hdc, pen as HGDIOBJ);
+        let ob = SelectObject(hdc, brush as HGDIOBJ);
+        let d = px(8);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, d, d);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        DeleteObject(pen as HGDIOBJ);
+        if fill.is_some() {
+            DeleteObject(brush as HGDIOBJ);
+        }
+    }
+
+    /// `s` in the window's font; returns the rectangle the text needed when `flags` has DT_CALCRECT.
+    unsafe fn text(hdc: HDC, s: &str, r: &RECT, c: Rgb, flags: u32) -> RECT {
+        let mut r = *r;
+        let mut ws: Vec<u16> = s.encode_utf16().collect();
+        SetBkMode(hdc, TRANSPARENT as _);
+        SetTextColor(hdc, c.colorref());
+        let of = SelectObject(hdc, FONT.with(|f| f.get()) as HGDIOBJ);
+        DrawTextW(hdc, ws.as_mut_ptr(), ws.len() as i32, &mut r, flags as _);
+        SelectObject(hdc, of);
+        r
+    }
+
+    /// Paint into a memory bitmap first, then copy: no flicker when a button changes state.
+    unsafe fn buffered(hdc: HDC, rc: &RECT, paint: impl FnOnce(HDC, &RECT)) {
+        let (wd, ht) = (rc.right - rc.left, rc.bottom - rc.top);
+        if wd <= 0 || ht <= 0 {
+            return;
+        }
+        let mdc = CreateCompatibleDC(hdc);
+        let bmp = CreateCompatibleBitmap(hdc, wd, ht);
+        let old = SelectObject(mdc, bmp as HGDIOBJ);
+        paint(mdc, &RECT { left: 0, top: 0, right: wd, bottom: ht });
+        BitBlt(hdc, rc.left, rc.top, wd, ht, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mdc);
+    }
+
+    /// A push button or the checkbox, in the theme's colours. They stay real Windows buttons (keyboard, screen
+    /// readers, BM_GETCHECK); only their look is painted here (comctl32's custom draw).
+    unsafe fn paint_button(h: HWND, kind: Painted, cd: &NMCUSTOMDRAW, p: &Palette) {
+        let st = SendMessageW(h, BM_GETSTATE, 0, 0);
+        let disabled = cd.uItemState & CDIS_DISABLED != 0 || IsWindowEnabled(h) == 0;
+        let pressed = !disabled && (st & BST_PUSHED != 0 || cd.uItemState & CDIS_SELECTED != 0);
+        let hot = !disabled && (st & BST_HOT != 0 || cd.uItemState & CDIS_HOT != 0);
+        // Like Windows: the focus ring only after the keyboard was used.
+        let focus = GetFocus() == h && SendMessageW(h, WM_QUERYUISTATE_, 0, 0) & UISF_HIDEFOCUS == 0;
+        let label = get_text(h);
+        buffered(cd.hdc, &cd.rc, |dc, r| {
+            solid(dc, r, p.window);
+            if kind == Painted::Check {
+                let checked = SendMessageW(h, BM_GETCHECK, 0, 0) == 1;
+                let size = px(16);
+                let top = r.top + (r.bottom - r.top - size) / 2;
+                let bx = RECT { left: r.left + px(1), top, right: r.left + px(1) + size, bottom: top + size };
+                if checked {
+                    let fill = if disabled {
+                        p.accent_disabled
+                    } else if pressed {
+                        p.accent_pressed
+                    } else if hot {
+                        p.accent_hover
+                    } else {
+                        p.accent
+                    };
+                    rounded(dc, &bx, Some(fill), fill, 1);
+                    let mark = if disabled { p.on_accent_disabled } else { p.on_accent };
+                    let pen = CreatePen(PS_SOLID, (size as f32 / 8.0).round().max(1.0) as i32, mark.colorref());
+                    let op = SelectObject(dc, pen as HGDIOBJ);
+                    let pt = |x: f32, y: f32| POINT { x: bx.left + (x * size as f32).round() as i32, y: bx.top + (y * size as f32).round() as i32 };
+                    let pts = [pt(0.26, 0.52), pt(0.43, 0.69), pt(0.76, 0.33)];
+                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+                    SelectObject(dc, op);
+                    DeleteObject(pen as HGDIOBJ);
+                } else {
+                    let fill = if disabled {
+                        p.button_disabled
+                    } else if pressed {
+                        p.button_pressed
+                    } else if hot {
+                        p.button_hover
+                    } else {
+                        p.field
+                    };
+                    rounded(dc, &bx, Some(fill), if disabled { p.text_disabled } else { p.field_underline }, 1);
+                }
+                let tr = RECT { left: bx.right + px(8), ..*r };
+                let fg = if disabled { p.text_disabled } else { p.text };
+                let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                text(dc, &label, &tr, fg, flags);
+                if focus {
+                    let need = text(dc, &label, &tr, fg, flags | DT_CALCRECT);
+                    let ring = RECT { left: r.left, top: r.top, right: (need.right + px(3)).min(r.right), bottom: r.bottom };
+                    rounded(dc, &ring, None, p.focus, 1);
+                }
+                return;
+            }
+            let (fill, border, mut fg) = if kind == Painted::Primary {
+                let f = if disabled {
+                    p.accent_disabled
+                } else if pressed {
+                    p.accent_pressed
+                } else if hot {
+                    p.accent_hover
+                } else {
+                    p.accent
+                };
+                (f, f, if disabled { p.on_accent_disabled } else { p.on_accent })
+            } else {
+                let f = if disabled {
+                    p.button_disabled
+                } else if pressed {
+                    p.button_pressed
+                } else if hot {
+                    p.button_hover
+                } else {
+                    p.button
+                };
+                (f, p.button_border, if disabled { p.text_disabled } else { p.button_text })
+            };
+            if pressed {
+                fg = fg.mix(fill, 0.25);
+            }
+            rounded(dc, r, Some(fill), border, 1);
+            if focus {
+                rounded(dc, r, None, p.focus, 2);
+            }
+            text(dc, &label, r, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
+    }
+
+    /// The "?": a small circled question mark.
+    unsafe fn paint_help(di: &DRAWITEMSTRUCT, p: &Palette) {
+        buffered(di.hDC, &di.rcItem, |dc, r| {
+            solid(dc, r, p.window);
+            let pen = CreatePen(PS_INSIDEFRAME, 1, p.text_secondary.colorref());
+            let op = SelectObject(dc, pen as HGDIOBJ);
+            let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, r.left, r.top, r.right, r.bottom);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            DeleteObject(pen as HGDIOBJ);
+            text(dc, "?", r, p.text_secondary, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        });
+    }
+
+    /// A text field's frame: rounded, with the bottom edge Windows 11 draws stronger (in the accent colour, 2 px,
+    /// while the field has the keyboard focus).
+    unsafe fn paint_field(hdc: HDC, f: &Field, focused: bool, p: &Palette) {
+        let focused = focused && f.underline;
+        rounded(hdc, &f.frame, Some(if focused { p.field_focused } else { p.field }), p.field_border, 1);
+        if f.underline {
+            let (c, t) = if focused { (p.accent, 2) } else { (p.field_underline, 1) };
+            let line = RECT { left: f.frame.left + px(2), top: f.frame.bottom - t, right: f.frame.right - px(2), bottom: f.frame.bottom };
+            solid(hdc, &line, c);
+        }
+    }
+
+    /// A text field: the edit control (borderless, in the field's colours) inside a frame the window paints.
+    unsafe fn field(parent: HWND, style: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16, font: HFONT, text_h: i32) -> HWND {
+        let frame = RECT { left: px(x), top: px(y), right: px(x + cx), bottom: px(y + cy) };
+        let multiline = style & ES_MULTILINE != 0;
+        let r = if multiline {
+            // room for the scroll bar inside the rounded corners
+            RECT { left: frame.left + px(6), top: frame.top + px(5), right: frame.right - px(2), bottom: frame.bottom - px(5) }
+        } else {
+            let top = frame.top + (frame.bottom - frame.top - text_h) / 2;
+            RECT { left: frame.left + px(8), top, right: frame.right - px(8), bottom: top + text_h }
+        };
+        let h = CreateWindowExW(0, w("EDIT").as_ptr(), w("").as_ptr(), WS_CHILD | WS_VISIBLE | style, r.left, r.top, r.right - r.left, r.bottom - r.top, parent, id as usize as HMENU, GetModuleHandleW(std::ptr::null()), std::ptr::null());
+        SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+        if !multiline {
+            SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        }
+        FIELDS.with(|f| f.borrow_mut().push(Field { edit: h as usize, frame, underline: !multiline }));
+        h
+    }
+
+    /// The field's frame and background change with the keyboard focus.
+    unsafe fn refresh_field(hwnd: HWND, edit: HWND) {
+        if let Some(f) = FIELDS.with(|f| f.borrow().iter().find(|x| x.edit == edit as usize).copied()) {
+            InvalidateRect(hwnd, &f.frame, 1);
+            InvalidateRect(edit, std::ptr::null(), 1);
+        }
     }
 
     /// Run `f` on the UI state. Controls notify the window synchronously while a handler is still running (e.g.
@@ -699,6 +1102,9 @@ mod gui {
             WM_COMMAND => {
                 let id = (wp & 0xffff) as u16;
                 let code = ((wp >> 16) & 0xffff) as u32;
+                if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                    refresh_field(hwnd, lp as HWND);
+                }
                 with_ui(|ui| match (id, code) {
                     (ID_PLAY, BN_CLICKED) => on_play(ui),
                     (ID_LOGIN, BN_CLICKED) => on_login(ui),
@@ -738,14 +1144,95 @@ mod gui {
                 drain_queue();
                 0
             }
-            WM_CTLCOLORSTATIC => {
-                // The read-only log gets a normal (white) edit background.
-                let is_log = LOG_HWND.with(|c| c.get()) == lp as usize;
-                if is_log {
-                    SetBkColor(wp as HDC, GetSysColor(COLOR_WINDOW));
-                    return GetSysColorBrush(COLOR_WINDOW) as LRESULT;
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                let Some(l) = look() else { return DefWindowProcW(hwnd, msg, wp, lp) };
+                let (hdc, ctl, p) = (wp as HDC, lp as usize, &l.pal);
+                // Text fields and the (read-only) log; labels, with explanations in the secondary colour.
+                let (fg, bg, brush) = if msg == WM_CTLCOLOREDIT || ctl == LOG_HWND.with(|c| c.get()) {
+                    if msg == WM_CTLCOLOREDIT && GetFocus() as usize == ctl {
+                        (p.field_text, p.field_focused, l.field_focused)
+                    } else {
+                        (p.field_text, p.field, l.field)
+                    }
+                } else if HINTS.with(|h| h.borrow().contains(&ctl)) {
+                    (p.text_secondary, p.window, l.window)
+                } else {
+                    (p.text, p.window, l.window)
+                };
+                SetTextColor(hdc, fg.colorref());
+                SetBkColor(hdc, bg.colorref());
+                brush as LRESULT
+            }
+            WM_NOTIFY => {
+                let hdr = &*(lp as *const NMHDR);
+                if hdr.code == NM_CUSTOMDRAW {
+                    if let (Some(l), Some(kind)) = (look(), painted_kind(hdr.hwndFrom)) {
+                        // High contrast: Windows draws the buttons in the user's system colours.
+                        if !l.pal.high_contrast {
+                            let cd = &*(lp as *const NMCUSTOMDRAW);
+                            if cd.dwDrawStage == CDDS_PREPAINT {
+                                paint_button(hdr.hwndFrom, kind, cd, &l.pal);
+                                return CDRF_SKIPDEFAULT;
+                            }
+                            return CDRF_DODEFAULT;
+                        }
+                    }
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DRAWITEM => {
+                let di = &*(lp as *const DRAWITEMSTRUCT);
+                match look() {
+                    Some(l) if di.hwndItem as usize == HELP.with(|c| c.get()) => {
+                        paint_help(di, &l.pal);
+                        1
+                    }
+                    _ => DefWindowProcW(hwnd, msg, wp, lp),
+                }
+            }
+            WM_ERASEBKGND => match look() {
+                Some(l) => {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut r);
+                    FillRect(wp as HDC, &r, l.window);
+                    1
+                }
+                None => DefWindowProcW(hwnd, msg, wp, lp),
+            },
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if let Some(l) = look() {
+                    let focus = GetFocus() as usize;
+                    FIELDS.with(|f| {
+                        for fl in f.borrow().iter() {
+                            paint_field(hdc, fl, fl.edit == focus, &l.pal);
+                        }
+                    });
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                // A click on a field's padding puts the cursor in the field.
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let hit = FIELDS.with(|f| f.borrow().iter().find(|fl| x >= fl.frame.left && x < fl.frame.right && y >= fl.frame.top && y < fl.frame.bottom).map(|fl| fl.edit));
+                if let Some(e) = hit {
+                    SetFocus(e as HWND);
+                }
+                0
+            }
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED_ => {
+                // The user switched dark/light mode, the accent colour or high contrast: follow now, and once more
+                // shortly after, in case Windows hadn't finished writing the new colours.
+                apply_theme(hwnd);
+                SetTimer(hwnd, THEME_TIMER, 700, None);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_TIMER if wp == THEME_TIMER => {
+                KillTimer(hwnd, THEME_TIMER);
+                apply_theme(hwnd);
+                0
             }
             WM_CLOSE => {
                 let close = with_ui(|ui| {
@@ -796,10 +1283,25 @@ mod gui {
         if tip.is_null() {
             return;
         }
-        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, (360.0 * scale) as LPARAM);
+        TIP.with(|c| c.set(tip as usize));
+        // The launcher breaks the lines itself (Windows versions disagree on whether the maximum width is scaled for
+        // the display): with the window's font, which is the tooltip's too. The maximum width leaves room for small
+        // differences, so the tooltip doesn't break the lines again.
+        let max = (TIP_WIDTH as f32 * scale).round() as i32;
+        let dc = GetDC(owner);
+        let old = SelectObject(dc, FONT.with(|f| f.get()) as HGDIOBJ);
+        let wrapped = deermuda_launcher::wrap::wrap(text, max, |s| {
+            let ws: Vec<u16> = s.encode_utf16().collect();
+            let mut size = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, ws.as_ptr(), ws.len() as i32, &mut size);
+            size.cx
+        });
+        SelectObject(dc, old);
+        ReleaseDC(owner, dc);
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, (max + max / 3) as LPARAM);
         SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30_000);
         SendMessageW(tip, TTM_SETDELAYTIME, TTDT_INITIAL, 150);
-        let mut wide = w(text);
+        let mut wide = w(&wrapped);
         for &t in tools {
             let mut ti: TTTOOLINFOW = std::mem::zeroed();
             ti.cbSize = std::mem::size_of::<TTTOOLINFOW>() as u32;
@@ -834,7 +1336,8 @@ mod gui {
                 hInstance: hinst,
                 hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
                 hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: (COLOR_BTNFACE as usize + 1) as HBRUSH,
+                // painted in WM_ERASEBKGND with the theme's colour
+                hbrBackground: std::ptr::null_mut(),
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class.as_ptr(),
                 hIconSm: std::ptr::null_mut(),
@@ -855,64 +1358,89 @@ mod gui {
             };
 
             let (cw, ch) = (560, 624);
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
             let title = format!("Deermuda-Client-Launcher {}", env!("CARGO_PKG_VERSION"));
             let hwnd = CreateWindowExW(0, class.as_ptr(), w(&title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null());
             MAIN_HWND = hwnd as usize;
+            SCALE.with(|c| c.set(scale));
+            FONT.with(|c| c.set(font as usize));
+            let text_h = {
+                let dc = GetDC(hwnd);
+                let old = SelectObject(dc, font as HGDIOBJ);
+                let mut tm: TEXTMETRICW = std::mem::zeroed();
+                GetTextMetricsW(dc, &mut tm);
+                SelectObject(dc, old);
+                ReleaseDC(hwnd, dc);
+                tm.tmHeight.max(1)
+            };
 
             let st = SS_LEFT;
             let ed = WS_TABSTOP | ES_AUTOHSCROLL;
             let bt = WS_TABSTOP | BS_PUSHBUTTON;
-            let edge = WS_EX_CLIENTEDGE;
-            let c = |class: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16| child(hwnd, class, text, style, ex, x, y, cx, cy, id, font, scale);
+            let c = |class: &str, text: &str, style: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16| child(hwnd, class, text, style, 0, x, y, cx, cy, id, font, scale);
+            // explanations next to the controls, in the theme's secondary text colour
+            let hint = |text: &str, x: i32, y: i32, cx: i32, cy: i32| {
+                let h = c("STATIC", text, st, x, y, cx, cy, 0);
+                HINTS.with(|v| v.borrow_mut().push(h as usize));
+            };
+            let fld = |style: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16| field(hwnd, style, x, y, cx, cy, id, font, text_h);
+            let button = |text: &str, style: u32, x: i32, y: i32, cx: i32, cy: i32, id: u16, kind: Painted| {
+                let h = c("BUTTON", text, style, x, y, cx, cy, id);
+                PAINTED.with(|v| v.borrow_mut().push((h as usize, kind)));
+                h
+            };
+            let plain = Painted::Button;
 
-            c("STATIC", "Game folder:", st, 0, 12, 15, 90, 18, 0);
-            let install_e = c("EDIT", "", ed, edge, 105, 12, 350, 23, ID_INSTALL);
-            let browse = c("BUTTON", "Browse...", bt, 0, 462, 11, 86, 25, ID_BROWSE);
+            c("STATIC", "Game folder:", st, 12, 15, 90, 18, 0);
+            let install_e = fld(ed, 105, 11, 350, 25, ID_INSTALL);
+            let browse = button("Browse...", bt, 462, 11, 86, 25, ID_BROWSE, plain);
 
-            c("STATIC", "Server:", st, 0, 12, 50, 90, 18, 0);
-            let server_e = c("EDIT", "", ed, edge, 105, 47, 230, 23, ID_SERVER);
-            c("STATIC", "Host name or IP address. Add :port only if the server's operator gives one.", st, 0, 342, 44, 206, 32, 0);
+            c("STATIC", "Server:", st, 12, 50, 90, 18, 0);
+            let server_e = fld(ed, 105, 46, 230, 25, ID_SERVER);
+            hint("Host name or IP address. Add :port only if the server's operator gives one.", 342, 44, 206, 32);
 
-            c("STATIC", "Account:", st, 0, 12, 87, 90, 18, 0);
-            let account_e = c("EDIT", "", ed, edge, 105, 84, 140, 23, ID_ACCOUNT);
-            c("STATIC", "Password:", st, 0, 255, 87, 62, 18, 0);
-            let password_e = c("EDIT", "", ed | ES_PASSWORD, edge, 318, 84, 128, 23, ID_PASSWORD);
-            let login_b = c("BUTTON", "Log in", bt, 0, 452, 83, 96, 25, ID_LOGIN);
-            let login_state = c("STATIC", "Not logged in.", st | SS_ENDELLIPSIS, 0, 105, 114, 340, 18, ID_LOGINSTATE);
-            let logout_b = c("BUTTON", "Log out", bt, 0, 452, 111, 96, 24, ID_LOGOUT);
-            let fawn_cb = c("BUTTON", "Start as fawn (new accounts only)", WS_TABSTOP | BS_AUTOCHECKBOX, 0, 105, 136, 232, 20, ID_FAWN);
-            let fawn_help = c("STATIC", "?", SS_CENTER | SS_NOTIFY | SS_SUNKEN, 0, 340, 137, 18, 18, ID_FAWNHELP);
-            c("STATIC", "The password goes to the server encrypted, once. The launcher keeps a login token, never the password.", st, 0, 105, 160, 443, 32, 0);
+            c("STATIC", "Account:", st, 12, 87, 90, 18, 0);
+            let account_e = fld(ed, 105, 83, 140, 25, ID_ACCOUNT);
+            c("STATIC", "Password:", st, 255, 87, 62, 18, 0);
+            let password_e = fld(ed | ES_PASSWORD, 318, 83, 128, 25, ID_PASSWORD);
+            let login_b = button("Log in", bt, 452, 83, 96, 25, ID_LOGIN, plain);
+            let login_state = c("STATIC", "Not logged in.", st | SS_ENDELLIPSIS, 105, 114, 340, 18, ID_LOGINSTATE);
+            let logout_b = button("Log out", bt, 452, 111, 96, 24, ID_LOGOUT, plain);
+            let fawn_cb = button("Start as fawn (new accounts only)", WS_TABSTOP | BS_AUTOCHECKBOX, 105, 136, 232, 20, ID_FAWN, Painted::Check);
+            let fawn_help = c("STATIC", "?", SS_OWNERDRAW | SS_NOTIFY, 340, 137, 18, 18, ID_FAWNHELP);
+            HELP.with(|c| c.set(fawn_help as usize));
+            hint("The password goes to the server encrypted, once. The launcher keeps a login token, never the password.", 105, 160, 443, 32);
 
-            let play_b = c("BUTTON", "Play", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 105, 196, 180, 34, ID_PLAY);
-            c("STATIC", "Sets up the game for the server (once), then starts it logged in.", st, 0, 295, 196, 253, 34, 0);
+            let play_b = button("Play", WS_TABSTOP | BS_DEFPUSHBUTTON, 105, 196, 180, 34, ID_PLAY, Painted::Primary);
+            hint("Sets up the game for the server (once), then starts it logged in.", 295, 196, 253, 34);
 
-            c("STATIC", "Symbol:", st, 0, 12, 246, 90, 18, 0);
-            let symbol_e = c("EDIT", "", ed, edge, 105, 243, 60, 23, ID_SYMBOL);
-            let setsym = c("BUTTON", "Set symbol", bt, 0, 172, 242, 96, 25, ID_SETSYM);
-            c("STATIC", "4 characters, e.g. AQet (2AQet: glyph set 2).", st, 0, 276, 246, 272, 18, 0);
-            let sym_result = c("STATIC", "", st, 0, 105, 271, 443, 32, ID_SYMRESULT);
+            c("STATIC", "Symbol:", st, 12, 246, 90, 18, 0);
+            let symbol_e = fld(ed, 105, 242, 60, 25, ID_SYMBOL);
+            let setsym = button("Set symbol", bt, 172, 242, 96, 25, ID_SETSYM, plain);
+            hint("4 characters, e.g. AQet (2AQet: glyph set 2).", 276, 246, 272, 18);
+            let sym_result = c("STATIC", "", st, 105, 271, 443, 32, ID_SYMRESULT);
 
-            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 0, 12, 311, 430, 18, 0);
-            let restore = c("BUTTON", "Restore default", bt, 0, 446, 307, 102, 25, ID_RESTORE);
-            let refs = c("STATIC", "", st, 0, 12, 333, 330, 18, 0);
-            let folder = c("BUTTON", "Source folder...", bt, 0, 342, 336, 98, 24, ID_FOLDER);
-            let verify = c("BUTTON", "Verify", bt, 0, 446, 336, 102, 24, ID_VERIFY);
-            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 0, 12, 355, 330, 18, 0);
+            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 12, 311, 430, 18, 0);
+            let restore = button("Restore default", bt, 446, 307, 102, 25, ID_RESTORE, plain);
+            let refs = c("STATIC", "", st, 12, 333, 330, 18, 0);
+            let folder = button("Source folder...", bt, 342, 336, 98, 24, ID_FOLDER, plain);
+            let verify = button("Verify", bt, 446, 336, 102, 24, ID_VERIFY, plain);
+            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 12, 355, 330, 18, 0);
 
-            let log = c("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, edge, 12, 380, 536, 232, ID_LOG);
+            let log = fld(WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 12, 380, 536, 232, ID_LOG);
+            LOG_HWND.with(|c| c.set(log as usize));
 
             // The "?" (and the checkbox itself) explain "Start as fawn" in a tooltip.
             add_tooltip(hwnd, hinst, &[fawn_help, fawn_cb], FAWN_HELP, scale);
+            // Dark or light like Windows, with the user's accent colour (before the window shows: no white flash).
+            apply_theme(hwnd);
 
             SendMessageW(symbol_e, EM_SETLIMITTEXT, 5, 0);
             SendMessageW(account_e, EM_SETLIMITTEXT, 64, 0);
             SendMessageW(password_e, EM_SETLIMITTEXT, 128, 0);
             SendMessageW(server_e, EM_SETLIMITTEXT, 200, 0);
-            LOG_HWND.with(|c| c.set(log as usize));
 
             // Pre-fill: settings first, then detection.
             let s = Settings::load();

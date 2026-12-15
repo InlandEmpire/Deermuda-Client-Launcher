@@ -11,7 +11,7 @@ default** puts every game file it touched back to its exact original bytes.
 > Claude Code, directed and tested by a human. Treat it as you would any early-stage code: read it before you rely
 > on it.
 
-**Status: 0.6.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
+**Status: 0.7.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
 It needs a server running **Deermuda 0.6.0 or newer** (**0.7.0** for "Start as fawn"). Play was tried with the real
 game against a real Deermuda server on one PC (on a copy of the game folder): the game starts logged in, connects,
 and a new account ticked "Start as fawn" is drawn as a fawn. This program was called Deermuda-Client-Patcher
@@ -54,6 +54,15 @@ It only counts for the login that creates the account; an account that already e
 box says. The log says what happened ("New account created: your deer starts as a fawn and grows into an adult deer
 in 30 more days", "Your deer is a fawn for 12 more days"). Older servers ignore the box and start every account as
 an adult. The game itself draws age 2 as a fawn and 4 as an adult; the server tells it which at every login.
+
+### Dark mode and accent colour
+The launcher looks like your Windows: dark when Windows is set to dark mode for apps (Settings > Personalization >
+Colors > "Choose your mode"), light otherwise, in the colours of Windows 11's own apps. Your **accent colour** is used
+where Windows uses it: the Play button, the ticked checkbox and the underline of the field you're typing in (a lighter
+shade of it in dark mode, a darker one in light mode, like Windows). Change the mode or the accent colour while the
+launcher is open and it follows at once. In **high contrast** mode it uses your high-contrast colours. The launcher
+only reads these settings. To force one look, set `DEERMUDA_LAUNCHER_THEME=dark` or `light` before starting it.
+Message boxes and the folder picker are Windows' own and look like Windows draws them.
 
 ### Symbol (pictogram)
 Your symbol is the pictogram other players see over your deer. A Deermuda server gives each account a random one;
@@ -175,7 +184,8 @@ files in another folder (tests).
 
 ## Wine
 Wine was **not available on the development machine, so the Wine path is untested**. The program avoids anything
-Wine lacks (no .NET, no WebView, no DWM) and detects Wine to skip the UAC elevation offer and the VirtualStore copy.
+Wine lacks (no .NET, no WebView; the dark title bar is asked of DWM only if it is there) and detects Wine to skip the
+UAC elevation offer, the VirtualStore copy and Windows' undocumented dark-mode switches for scroll bars and menus.
 The saved login uses DPAPI, which Wine provides.
 
 ## Not verified / known limits
@@ -185,6 +195,11 @@ The saved login uses DPAPI, which Wine provides.
 - The fawn checked in the game: a new account with "Start as fawn" is drawn as a fawn, one without as an adult (same
   place, same camera). Growing up after the fawn time was checked on the server (the login then says age 4), not
   by waiting 30 days in the game.
+- The theme was checked on Windows 11 23H2 at 200% scaling, dark and light, with the default blue accent: the
+  window, buttons (hover, keyboard focus), checkbox, fields, log scroll bar, tooltip and right-click menu. Not
+  watched: switching the mode or the accent while the launcher is open (it re-reads the settings when Windows
+  announces the change), other accent colours on screen (the colour rules are tested for readability with many),
+  high contrast, Windows 10.
 - Running the game elevated (after the launcher restarted itself as administrator, the game runs elevated too and
   reads the real preferences file rather than the VirtualStore copy; the launcher sets both).
 - Other Windows versions and other copies of 3.41 (a file that differs from the known original is refused).
