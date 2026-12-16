@@ -1,5 +1,5 @@
 //! Deermuda's own endpoints for the launcher, over the encrypted connection ([`crate::tls`]): log in (the password
-//! goes out once and a session token comes back), check a login, log out, choose a symbol.
+//! goes out once and a session token comes back), check a login, log out, choose a symbol, choose a set.
 //!
 //! Every call needs the server's trusted key ([`crate::trust`]); nothing is sent to a server whose key the player
 //! hasn't confirmed.
@@ -14,6 +14,8 @@ use crate::tls::{self, ConnectError};
 pub const SESSION_PATH: &str = "/deermuda/session";
 pub const LOGOUT_PATH: &str = "/deermuda/logout";
 pub const SYMBOL_PATH: &str = "/deermuda/symbol";
+/// Deermuda 0.8.0 and newer.
+pub const SET_PATH: &str = "/deermuda/set";
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -44,13 +46,18 @@ fn pinned(server: &Server) -> Result<String, Problem> {
 }
 
 fn call(server: &Server, path: &str, body: &str) -> Result<Reply, Problem> {
+    call_needing(server, path, body, "0.6.0", "the launcher")
+}
+
+/// [`call`] to an endpoint that only servers from `version` on have (`what`: what needs it).
+fn call_needing(server: &Server, path: &str, body: &str, version: &str, what: &str) -> Result<Reply, Problem> {
     let pin = pinned(server)?;
     let r = tls::post_form(server, &pin, path, body, TIMEOUT).map_err(Problem::Connect)?;
     if r.deermuda.is_none() {
         return Err(Problem::Refused(format!("{} answered, but not as a Deermuda server.", server.http_authority())));
     }
     if r.status == 404 || r.status == 405 {
-        return Err(Problem::Refused(format!("This server (Deermuda {}) is too old for the launcher: it needs Deermuda 0.6.0 or newer.", r.deermuda.clone().unwrap_or_default())));
+        return Err(Problem::Refused(format!("This server (Deermuda {}) is too old for {what}: it needs Deermuda {version} or newer.", r.deermuda.clone().unwrap_or_default())));
     }
     Ok(r)
 }
@@ -146,6 +153,20 @@ pub fn set_symbol(server: &Server, l: &Login, symbol: &str) -> Result<String, Pr
     match r.status {
         200 if !r.body.is_empty() => Ok(r.body.clone()),
         200 => Ok("The server accepted the symbol.".into()),
+        403 if r.body.starts_with("Wrong") => Err(Problem::Ended("Your launcher login has ended. Log in again.".into())),
+        _ => Err(Problem::Refused(refused(&r))),
+    }
+}
+
+/// Ask the server to give the logged-in account the set `set` (`antlers,mask,pelt,shapeshift`, four numbers, e.g.
+/// from a set file read with [`crate::spellset`]). Only the numbers are sent; the server checks them. Ok: the server's
+/// confirmation.
+pub fn set_set(server: &Server, l: &Login, set: &str) -> Result<String, Problem> {
+    let set = crate::spellset::parse_values(set).map_err(Problem::Refused)?;
+    let r = call_needing(server, SET_PATH, &format!("name={}&pass={}&set={}", form_encode(&l.name), form_encode(&l.token), form_encode(&set)), "0.8.0", "sets")?;
+    match r.status {
+        200 if !r.body.is_empty() => Ok(r.body.clone()),
+        200 => Ok("The server accepted the set.".into()),
         403 if r.body.starts_with("Wrong") => Err(Problem::Ended("Your launcher login has ended. Log in again.".into())),
         _ => Err(Problem::Refused(refused(&r))),
     }

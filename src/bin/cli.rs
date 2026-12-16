@@ -7,6 +7,7 @@ use deermuda_launcher::cgr::CgrFile;
 use deermuda_launcher::client;
 use deermuda_launcher::play::{self, PlayError};
 use deermuda_launcher::rules::{Config, Kind, Server};
+use deermuda_launcher::spellset::{self, SetFile};
 use deermuda_launcher::{bridge, patch, patcher, session, sources, trust, util, TARGETS};
 
 const USAGE: &str = "deermuda-client-launcher-cli <command>        (SERVER = host or IPv4, optionally :port)
@@ -26,6 +27,11 @@ const USAGE: &str = "deermuda-client-launcher-cli <command>        (SERVER = hos
   whoami   --server SERVER                check the saved login with the server
   set-symbol --server SERVER --symbol SYMBOL
                                           ask the server to give the logged-in account this symbol
+  read-set <SpellData.cgr>                show a set file's spells (top first) and the set the game shows
+  set-spells --server SERVER (--file SpellData.cgr [--layers A,M,P,S] | --values A,M,P,S)
+                                          ask the server to give the logged-in account this set. From a set file:
+                                          the set the game shows, or with --layers one spell per list, counted
+                                          from the top (1 = top, 0 = none). Only the four numbers are sent
   play     <install> --server SERVER [--source DIR] [--no-auto-login]
                                           set up the game, start the bridge and the game; returns when it closes
   bridge   --server SERVER [--listen ADDR]
@@ -43,6 +49,13 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 
 fn print(s: String) {
     println!("{s}");
+}
+
+/// `--layers A,M,P,S`: per list, the spell counted from the top (1 = top), 0 for none.
+fn layers_arg(s: &str) -> Result<spellset::Choice, String> {
+    let n: Vec<usize> = s.split(',').map(|p| p.trim().parse::<usize>()).collect::<Result<_, _>>().map_err(|_| "--layers: four numbers, e.g. 2,2,1,1 (1 = top, 0 = none)")?;
+    let [a, m, p, b] = n[..] else { return Err("--layers: four numbers, e.g. 2,2,1,1 (1 = top, 0 = none)".into()) };
+    Ok([a, m, p, b].map(|k| k.checked_sub(1)))
 }
 
 fn server_arg(args: &[String]) -> Result<Server, String> {
@@ -174,6 +187,35 @@ fn main() -> ExitCode {
             if let Ok(now) = client::check(&server, &l) {
                 let _ = session::save(&now);
             }
+            Ok(())
+        })(),
+        "read-set" => (|| {
+            let f = SetFile::read(&pos(1).ok_or(USAGE)?)?;
+            for (slot, name) in spellset::SLOTS.iter().enumerate() {
+                let layers = f.layers(slot);
+                println!("{name:<11} {}", if layers.is_empty() { "(none)".to_string() } else { layers.join(" ") });
+            }
+            println!("the game shows: {}", f.set(&f.default_choice()));
+            Ok(())
+        })(),
+        "set-spells" => (|| {
+            let server = server_arg(&args)?;
+            let set = match (arg_value(&args, "--file"), arg_value(&args, "--values")) {
+                (Some(file), None) => {
+                    let f = SetFile::read(Path::new(&file))?;
+                    let choice = match arg_value(&args, "--layers") {
+                        None => f.default_choice(),
+                        Some(l) => layers_arg(&l)?,
+                    };
+                    f.set(&choice)
+                }
+                (None, Some(v)) => spellset::parse_values(&v)?,
+                _ => return Err("give either --file or --values".into()),
+            };
+            let l = play::current_login(&server).map_err(|e| e.to_string())?;
+            println!("set {set}");
+            let msg = client::set_set(&server, &l, &set).map_err(|e| e.to_string())?;
+            println!("{msg}");
             Ok(())
         })(),
         "play" => (|| {

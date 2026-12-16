@@ -20,6 +20,7 @@ pub mod rules;
 pub mod session;
 pub mod settings;
 pub mod sources;
+pub mod spellset;
 pub mod symbol;
 pub mod table;
 pub mod theme;

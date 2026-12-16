@@ -21,6 +21,7 @@ mod gui {
     use deermuda_launcher::rules::Server;
     use deermuda_launcher::session::{self, Login};
     use deermuda_launcher::settings::Settings;
+    use deermuda_launcher::spellset::{self, SetFile};
     use deermuda_launcher::symbol::{self, SymbolCheck};
     use deermuda_launcher::theme::{self, Palette, Rgb};
     use deermuda_launcher::tls::ConnectError;
@@ -57,6 +58,15 @@ mod gui {
     const ID_LOG: u16 = 118;
     const ID_FAWN: u16 = 119;
     const ID_FAWNHELP: u16 = 120;
+    const ID_SETFILE: u16 = 121;
+    const ID_SETBROWSE: u16 = 122;
+    const ID_USESET: u16 = 123;
+    const ID_SETRESULT: u16 = 124;
+    /// The four spell lists (antlers, mask, pelt, shapeshift): 125-128.
+    const ID_LAYER: u16 = 125;
+
+    /// What the set line says before a set file is chosen.
+    const SET_HINT: &str = "Choose a set file (SpellData.cgr). It stays on this PC: only its four spell numbers go to the server.";
 
     /// The "?" next to "Start as fawn": shown as a tooltip.
     const FAWN_HELP: &str = "Only used the first time you log in with an account name the server doesn't know yet, when the server creates your account.\n\nTicked: your deer starts as a fawn. After the server's fawn time (30 days unless its operator changed it) it grows into an adult deer by itself.\n\nUnticked: your deer starts as an adult.\n\nAn account that already exists keeps its age: this box changes nothing for it. (Older servers ignore it and start everyone as an adult.)";
@@ -124,6 +134,15 @@ mod gui {
     const IDYES: i32 = 6;
     const BIF_RETURNONLYFSDIRS: u32 = 0x1;
     const BIF_NEWDIALOGSTYLE: u32 = 0x40;
+    // drop-down lists
+    const CBS_DROPDOWNLIST: u32 = 0x3;
+    const CB_ADDSTRING: u32 = 0x0143;
+    const CB_GETCURSEL: u32 = 0x0147;
+    const CB_RESETCONTENT: u32 = 0x014B;
+    const CB_SETCURSEL: u32 = 0x014E;
+    const CB_SETMINVISIBLE: u32 = 0x1701;
+    const CBN_SELCHANGE: u32 = 1;
+    const WM_CTLCOLORLISTBOX_: u32 = 0x0134;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -135,6 +154,7 @@ mod gui {
         Login { name: String, pass: String, fawn: bool },
         Play,
         SetSymbol(String),
+        UseSet(String),
     }
 
     /// Messages from the worker thread to the window.
@@ -154,6 +174,8 @@ mod gui {
         KeyChanged { server: Server, trusted: String, seen: String, retry: Retry },
         /// The server's answer to "Set symbol" (Ok: set; Err: why not).
         SymbolResult(Result<String, String>),
+        /// The server's answer to "Use set".
+        SetResult(Result<String, String>),
         Playing(bool),
         Done,
     }
@@ -182,6 +204,12 @@ mod gui {
         fawn: HWND,
         login_state: HWND,
         sym_result: HWND,
+        /// The set file's path, the spell lists (antlers, mask, pelt, shapeshift) and the answer line.
+        set_file: HWND,
+        layers: [HWND; 4],
+        set_result: HWND,
+        /// The set file read last, and from where (only its numbers are kept; the file is never changed).
+        set: Option<(PathBuf, SetFile)>,
         status: HWND,
         refs: HWND,
         log: HWND,
@@ -233,6 +261,8 @@ mod gui {
         static LOOK: Cell<Option<Look>> = const { Cell::new(None) };
         static FIELDS: RefCell<Vec<Field>> = const { RefCell::new(Vec::new()) };
         static HINTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        /// The drop-down lists (dark or light like the window).
+        static COMBOS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static PAINTED: RefCell<Vec<(usize, Painted)>> = const { RefCell::new(Vec::new()) };
         static TIP: Cell<usize> = const { Cell::new(0) };
         /// The "?" next to "Start as fawn".
@@ -313,6 +343,7 @@ mod gui {
             }
         }
         let edits: Vec<usize> = FIELDS.with(|f| f.borrow().iter().map(|x| x.edit).collect());
+        let combos: Vec<usize> = COMBOS.with(|c| c.borrow().clone());
         if build >= 18362 && !install::is_wine() {
             let ux = system_dll("uxtheme.dll");
             if !ux.is_null() {
@@ -331,7 +362,7 @@ mod gui {
                 if let Some(f) = GetProcAddress(ux, 133usize as *const u8) {
                     let f: unsafe extern "system" fn(HWND, bool) -> u8 = std::mem::transmute(f);
                     f(hwnd, dark);
-                    for e in &edits {
+                    for e in edits.iter().chain(&combos) {
                         f(*e as HWND, dark);
                     }
                 }
@@ -357,6 +388,11 @@ mod gui {
         let tip = TIP.with(|c| c.get()) as HWND;
         if !tip.is_null() {
             SetWindowTheme(tip, if dark { name_ptr } else { std::ptr::null() }, std::ptr::null());
+        }
+        // drop-down lists: Windows' dark look for them is "DarkMode_CFD"; their open list takes WM_CTLCOLORLISTBOX
+        let cfd = w("DarkMode_CFD");
+        for c in &combos {
+            SetWindowTheme(*c as HWND, if dark { cfd.as_ptr() } else { name_ptr }, std::ptr::null());
         }
     }
 
@@ -642,6 +678,7 @@ mod gui {
             symbol: get_text(ui.symbol).trim().to_string(),
             account: get_text(ui.account).trim().to_string(),
             start_as_fawn: is_checked(ui.fawn),
+            set_file: get_text(ui.set_file).trim().to_string(),
         };
         let _ = s.save();
     }
@@ -804,8 +841,28 @@ mod gui {
         }
     }
 
+    fn set_job(server: Server, set: String) -> impl FnOnce() + Send + 'static {
+        move || {
+            let Some(l) = session::load().filter(|l| l.is_for(&server)) else {
+                return post(Msg::SetResult(Err("Log in first.".into())));
+            };
+            match client::set_set(&server, &l, &set) {
+                Ok(m) => post(Msg::SetResult(Ok(m))),
+                Err(p @ (Problem::Untrusted | Problem::Ended(_) | Problem::Connect(ConnectError::KeyChanged { .. }))) => {
+                    post(Msg::SetResult(Err(p.to_string())));
+                    report_problem(&server, p, Retry::UseSet(set));
+                }
+                Err(p) => post(Msg::SetResult(Err(p.to_string()))),
+            }
+        }
+    }
+
     fn run_retry(ui: &mut Ui, r: Retry) {
         match r {
+            Retry::UseSet(set) => match server_of(ui) {
+                Ok(s) => start_job(ui, set_job(s, set)),
+                Err(e) => append_log(ui.log, &format!("Server: {e}")),
+            },
             Retry::Login { name, pass, fawn } => match server_of(ui) {
                 Ok(s) => start_job(ui, login_job(s, name, pass, fawn)),
                 Err(e) => append_log(ui.log, &format!("Server: {e}")),
@@ -950,6 +1007,156 @@ mod gui {
         }
     }
 
+    /// The Windows file dialog for a set file (`*.cgr`). Only picks a path: nothing is opened here.
+    fn choose_set_file(owner: HWND, current: &str) -> Option<PathBuf> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+        let filter: Vec<u16> = "Set files (SpellData.cgr)\0*.cgr\0All files\0*.*\0\0".encode_utf16().collect();
+        let title = w("Choose a set file (SpellData.cgr)");
+        let mut buf = vec![0u16; 1024];
+        let start = Path::new(current).parent().filter(|d| d.is_dir()).map(|d| w(&d.display().to_string()));
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrInitialDir = start.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_DONTADDTORECENT;
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    }
+
+    /// "1st" is the top of a list.
+    fn place(k: usize) -> String {
+        match k {
+            1 => "top".into(),
+            k if k % 100 / 10 == 1 => format!("{k}th"),
+            k if k % 10 == 1 => format!("{k}st"),
+            k if k % 10 == 2 => format!("{k}nd"),
+            k if k % 10 == 3 => format!("{k}rd"),
+            k => format!("{k}th"),
+        }
+    }
+
+    /// The set the four lists show (`antlers,mask,pelt,shapeshift`), if a set file is loaded.
+    fn chosen_set(ui: &Ui) -> Option<String> {
+        let (_, f) = ui.set.as_ref()?;
+        let mut choice: spellset::Choice = [None; 4];
+        for (slot, c) in ui.layers.iter().enumerate() {
+            // item 0 is "none"; item k is the k-th spell from the top
+            let sel = unsafe { SendMessageW(*c, CB_GETCURSEL, 0, 0) };
+            choice[slot] = usize::try_from(sel).ok().and_then(|k| k.checked_sub(1));
+        }
+        Some(f.set(&choice))
+    }
+
+    /// Read the set file at `path` (only read, at most 64 KB) and fill the four lists, with the spells the game
+    /// showed chosen. `quiet`: at start, nothing in the log.
+    fn load_set_file(ui: &mut Ui, path: &Path, quiet: bool) {
+        for c in &ui.layers {
+            unsafe {
+                SendMessageW(*c, CB_RESETCONTENT, 0, 0);
+            }
+        }
+        ui.set = None;
+        let f = match SetFile::read(path) {
+            Ok(f) => f,
+            Err(e) => {
+                set_text(ui.set_result, &e);
+                if !quiet {
+                    append_log(ui.log, &format!("Set file: {e}"));
+                }
+                return;
+            }
+        };
+        let choice = f.default_choice();
+        for (slot, c) in ui.layers.iter().enumerate() {
+            unsafe {
+                SendMessageW(*c, CB_ADDSTRING, 0, w("none").as_ptr() as LPARAM);
+                for (k, v) in f.layers(slot).iter().enumerate() {
+                    SendMessageW(*c, CB_ADDSTRING, 0, w(&format!("{v} ({})", place(k + 1))).as_ptr() as LPARAM);
+                }
+                SendMessageW(*c, CB_SETCURSEL, choice[slot].map_or(0, |k| k + 1), 0);
+            }
+        }
+        let name = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let set = f.set(&choice);
+        if !quiet {
+            append_log(ui.log, &format!("Set file{}: the game shows the set {set}. Each spell list, top first:", if name.is_empty() { String::new() } else { format!(" in \"{name}\"") }));
+            for (slot, n) in spellset::SLOTS.iter().enumerate() {
+                let l = f.layers(slot);
+                append_log(ui.log, &format!("  {n}: {}", if l.is_empty() { "(none)".to_string() } else { l.join(" ") }));
+            }
+        }
+        set_text(ui.set_result, &format!("Set {set}: what the game shows with this file. Choose other spells from its lists if you like, then press Use set."));
+        ui.set = Some((path.to_path_buf(), f));
+    }
+
+    fn on_set_browse(ui: &mut Ui) {
+        if let Some(p) = choose_set_file(ui.hwnd, get_text(ui.set_file).trim()) {
+            set_text(ui.set_file, &p.display().to_string());
+            load_set_file(ui, &p, false);
+            save_settings(ui);
+        }
+    }
+
+    /// A path typed (or pasted) into the set file field.
+    fn on_set_file_changed(ui: &mut Ui) {
+        let typed = PathBuf::from(get_text(ui.set_file).trim());
+        if ui.set.as_ref().is_some_and(|(p, _)| *p == typed) {
+            return;
+        }
+        if typed.as_os_str().is_empty() {
+            for c in &ui.layers {
+                unsafe {
+                    SendMessageW(*c, CB_RESETCONTENT, 0, 0);
+                }
+            }
+            ui.set = None;
+            set_text(ui.set_result, SET_HINT);
+        } else {
+            load_set_file(ui, &typed, false);
+        }
+        save_settings(ui);
+    }
+
+    fn on_layer_changed(ui: &mut Ui) {
+        if let Some(set) = chosen_set(ui) {
+            set_text(ui.set_result, &format!("Set {set}. Press Use set to wear it from your next login."));
+        }
+    }
+
+    /// "Use set": ask the server, as the logged-in account, for the set the lists show. Only the four numbers are
+    /// sent; the server checks them and its answer appears under the lists and in the log.
+    fn on_use_set(ui: &mut Ui) {
+        if ui.busy {
+            return;
+        }
+        let say = |ui: &Ui, s: &str| {
+            set_text(ui.set_result, s);
+            append_log(ui.log, &format!("Use set: {s}"));
+        };
+        let server = match server_of(ui) {
+            Ok(s) => s,
+            Err(e) => return say(ui, &format!("Server: {e}")),
+        };
+        // a path typed but not yet read (the field still has the focus)
+        on_set_file_changed(ui);
+        let Some(set) = chosen_set(ui) else { return say(ui, "Choose a set file first.") };
+        if !ui.logged_in {
+            return say(ui, "Log in first.");
+        }
+        save_settings(ui);
+        set_text(ui.set_result, &format!("Asking {} for the set {set}...", server.http_authority()));
+        append_log(ui.log, &format!("--- Use set {set} on {} (only these four numbers are sent)", server.http_authority()));
+        start_job(ui, set_job(server, set));
+    }
+
     fn on_symbol_changed(ui: &mut Ui) {
         if let SymbolCheck::Warning(wn) = symbol::check(&get_text(ui.symbol)) {
             set_text(ui.sym_result, &wn);
@@ -1083,6 +1290,14 @@ mod gui {
                     set_text(ui.sym_result, &shown);
                     append_log(ui.log, &logged);
                 }
+                Msg::SetResult(r) => {
+                    let (shown, logged) = match &r {
+                        Ok(m) => (m.clone(), format!("Use set: server says: {m}")),
+                        Err(e) => (format!("Not set: {e}"), format!("Use set: not set: {e}")),
+                    };
+                    set_text(ui.set_result, &shown);
+                    append_log(ui.log, &logged);
+                }
                 Msg::Playing(p) => {
                     ui.playing = p;
                     set_text(ui.play, if p { "Playing..." } else { "Play" });
@@ -1126,6 +1341,10 @@ mod gui {
                     (ID_SYMBOL, EN_KILLFOCUS) => on_symbol_changed(ui),
                     (ID_ACCOUNT, EN_KILLFOCUS) => save_settings(ui),
                     (ID_SETSYM, BN_CLICKED) => on_set_symbol(ui),
+                    (ID_SETBROWSE, BN_CLICKED) => on_set_browse(ui),
+                    (ID_SETFILE, EN_KILLFOCUS) => on_set_file_changed(ui),
+                    (ID_USESET, BN_CLICKED) => on_use_set(ui),
+                    (i, CBN_SELCHANGE) if (ID_LAYER..ID_LAYER + 4).contains(&i) => on_layer_changed(ui),
                     (ID_INSTALL, EN_KILLFOCUS) => {
                         let p = install_path(ui);
                         if !ui.busy && install::is_valid_install(&p) {
@@ -1144,11 +1363,14 @@ mod gui {
                 drain_queue();
                 0
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX_ => {
                 let Some(l) = look() else { return DefWindowProcW(hwnd, msg, wp, lp) };
                 let (hdc, ctl, p) = (wp as HDC, lp as usize, &l.pal);
-                // Text fields and the (read-only) log; labels, with explanations in the secondary colour.
-                let (fg, bg, brush) = if msg == WM_CTLCOLOREDIT || ctl == LOG_HWND.with(|c| c.get()) {
+                // Text fields, the open drop-down lists and the (read-only) log; labels, with explanations in the
+                // secondary colour.
+                let (fg, bg, brush) = if msg == WM_CTLCOLORLISTBOX_ {
+                    (p.field_text, p.field, l.field)
+                } else if msg == WM_CTLCOLOREDIT || ctl == LOG_HWND.with(|c| c.get()) {
                     if msg == WM_CTLCOLOREDIT && GetFocus() as usize == ctl {
                         (p.field_text, p.field_focused, l.field_focused)
                     } else {
@@ -1357,7 +1579,7 @@ mod gui {
                 GetStockObject(DEFAULT_GUI_FONT) as HFONT
             };
 
-            let (cw, ch) = (560, 624);
+            let (cw, ch) = (560, 693);
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let mut r = RECT { left: 0, top: 0, right: (cw as f32 * scale) as i32, bottom: (ch as f32 * scale) as i32 };
             AdjustWindowRectEx(&mut r, style, 0, 0);
@@ -1422,14 +1644,30 @@ mod gui {
             hint("4 characters, e.g. AQet (2AQet: glyph set 2).", 276, 246, 272, 18);
             let sym_result = c("STATIC", "", st, 105, 271, 443, 32, ID_SYMRESULT);
 
-            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 12, 311, 430, 18, 0);
-            let restore = button("Restore default", bt, 446, 307, 102, 25, ID_RESTORE, plain);
-            let refs = c("STATIC", "", st, 12, 333, 330, 18, 0);
-            let folder = button("Source folder...", bt, 342, 336, 98, 24, ID_FOLDER, plain);
-            let verify = button("Verify", bt, 446, 336, 102, 24, ID_VERIFY, plain);
-            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 12, 355, 330, 18, 0);
+            // the set: a set file on this PC, one spell per list, and the server's answer
+            c("STATIC", "Set file:", st, 12, 315, 90, 18, 0);
+            let set_file_e = fld(ed, 105, 311, 236, 25, ID_SETFILE);
+            let set_browse = button("Choose file...", bt, 347, 311, 96, 25, ID_SETBROWSE, plain);
+            let use_set = button("Use set", bt, 449, 311, 99, 25, ID_USESET, plain);
+            let mut layers = [std::ptr::null_mut(); 4];
+            for (i, label) in ["Antlers", "Mask", "Pelt", "Shapeshift"].iter().enumerate() {
+                let x = 105 + i as i32 * 112;
+                hint(label, x, 341, 106, 16);
+                // the height includes the open list
+                layers[i] = c("COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, x, 358, 106, 240, ID_LAYER + i as u16);
+                SendMessageW(layers[i], CB_SETMINVISIBLE, 12, 0);
+                COMBOS.with(|v| v.borrow_mut().push(layers[i] as usize));
+            }
+            let set_result = c("STATIC", SET_HINT, st, 105, 388, 443, 32, ID_SETRESULT);
 
-            let log = fld(WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 12, 380, 536, 232, ID_LOG);
+            let status = c("STATIC", "Game: reading the game files...", st | SS_PATHELLIPSIS, 12, 430, 430, 18, 0);
+            let restore = button("Restore default", bt, 446, 426, 102, 25, ID_RESTORE, plain);
+            let refs = c("STATIC", "", st, 12, 452, 330, 18, 0);
+            let folder = button("Source folder...", bt, 342, 455, 98, 24, ID_FOLDER, plain);
+            let verify = button("Verify", bt, 446, 455, 102, 24, ID_VERIFY, plain);
+            let originals = c("STATIC", "Originals: ...", st | SS_ENDELLIPSIS, 12, 474, 330, 18, 0);
+
+            let log = fld(WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY, 12, 499, 536, 182, ID_LOG);
             LOG_HWND.with(|c| c.set(log as usize));
 
             // The "?" (and the checkbox itself) explain "Start as fawn" in a tooltip.
@@ -1441,6 +1679,7 @@ mod gui {
             SendMessageW(account_e, EM_SETLIMITTEXT, 64, 0);
             SendMessageW(password_e, EM_SETLIMITTEXT, 128, 0);
             SendMessageW(server_e, EM_SETLIMITTEXT, 200, 0);
+            SendMessageW(set_file_e, EM_SETLIMITTEXT, 1000, 0);
 
             // Pre-fill: settings first, then detection.
             let s = Settings::load();
@@ -1455,6 +1694,7 @@ mod gui {
             set_text(server_e, &s.server);
             set_text(symbol_e, &s.symbol);
             set_text(account_e, &s.account);
+            set_text(set_file_e, &s.set_file);
             SendMessageW(fawn_cb, BM_SETCHECK, if s.start_as_fawn { 1 } else { 0 }, 0);
             let source_folder = (!s.source_folder.is_empty()).then(|| PathBuf::from(&s.source_folder));
 
@@ -1469,12 +1709,16 @@ mod gui {
                 fawn: fawn_cb,
                 login_state,
                 sym_result,
+                set_file: set_file_e,
+                layers,
+                set_result,
+                set: None,
                 status,
                 refs,
                 log,
                 play: play_b,
                 logout: logout_b,
-                buttons: vec![browse, restore, folder, verify, setsym, login_b, fawn_cb],
+                buttons: [browse, restore, folder, verify, setsym, login_b, fawn_cb, set_browse, use_set].into_iter().chain(layers).collect(),
                 source_folder,
                 busy: false,
                 playing: false,
@@ -1484,6 +1728,10 @@ mod gui {
             append_log(log, &format!("Deermuda-Client-Launcher {} - game folder: {} ({how})", env!("CARGO_PKG_VERSION"), inst.display()));
             if install::is_wine() {
                 append_log(log, "Running under Wine.");
+            }
+            // the set file chosen last: its lists again (only read)
+            if !s.set_file.trim().is_empty() {
+                load_set_file(&mut ui, Path::new(s.set_file.trim()), true);
             }
             refresh(&mut ui);
             UI.with(|u| *u.borrow_mut() = Some(ui));

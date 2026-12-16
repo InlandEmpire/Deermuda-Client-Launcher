@@ -59,6 +59,10 @@ fn route(first: &str, body: &str) -> (&'static str, String) {
         ["POST", "/deermuda/logout"] => ("200 OK", "Logged out.".into()),
         ["POST", "/deermuda/symbol"] if form(body, "pass").as_deref() == Some(TOKEN) => ("200 OK", "Your symbol is now 2AQet.".into()),
         ["POST", "/deermuda/symbol"] => ("403 Forbidden", "Wrong password.".into()),
+        // Deermuda 0.8.0's sets; "Elder" plays a server from before it (no such endpoint)
+        ["POST", "/deermuda/set"] if form(body, "name").as_deref() == Some("Elder") => ("404 Not Found", "not found".into()),
+        ["POST", "/deermuda/set"] if form(body, "pass").as_deref() == Some(TOKEN) => ("200 OK", format!("Your set is now {}.", form(body, "set").unwrap_or_default().replace("%2C", ","))),
+        ["POST", "/deermuda/set"] => ("403 Forbidden", "Wrong account name or password.".into()),
         [_, target] if target.starts_with("/TheEndlessForest/") => ("200 OK", format!("echo {target}")),
         _ => ("404 Not Found", "no".into()),
     }
@@ -187,6 +191,53 @@ fn trust_then_login_check_and_logout() {
     let reqs = seen(&s);
     assert_eq!(reqs.iter().filter(|r| r.contains(PASSWORD)).count(), 1, "{reqs:#?}");
     assert!(reqs.iter().all(|r| r.starts_with("POST /deermuda/")), "{reqs:#?}");
+}
+
+#[test]
+fn a_set_is_sent_as_four_numbers() {
+    home();
+    let s = stand_in();
+    trust::set(&s.server, &s.fingerprint).unwrap();
+    let l = Login { server: trust::key_of(&s.server), name: "Deer".into(), symbol: "AQet".into(), token: TOKEN.into() };
+    // read from a set file, sent as its numbers
+    let file = deermuda_launcher::spellset::SetFile::parse(&set_file()).unwrap();
+    let set = file.set(&file.default_choice());
+    assert_eq!(client::set_set(&s.server, &l, &set).unwrap(), "Your set is now 30,30,40,0.");
+    assert_eq!(client::set_set(&s.server, &l, " 1.03, 10, 9.6875 ,4").unwrap(), "Your set is now 1.03,10,9.6875,4.");
+    // what can't be a set at all isn't sent
+    let before = seen(&s).len();
+    for bad in ["1,2,3", "-1,0,0,0", "1e3,0,0,0", "QVRS"] {
+        assert!(matches!(client::set_set(&s.server, &l, bad), Err(Problem::Refused(_))), "{bad}");
+    }
+    assert_eq!(seen(&s).len(), before);
+    // an ended login, a server from before sets
+    let ended = Login { token: "dmt_00".into(), ..l.clone() };
+    assert!(matches!(client::set_set(&s.server, &ended, "0,0,0,0"), Err(Problem::Ended(_))));
+    let elder = Login { name: "Elder".into(), ..l.clone() };
+    let Err(Problem::Refused(why)) = client::set_set(&s.server, &elder, "0,0,0,0") else { panic!() };
+    assert!(why.contains("too old for sets") && why.contains("Deermuda 0.8.0"), "{why}");
+    // on the wire: the name, the token and four numbers; never the file
+    let sets: Vec<String> = seen(&s).into_iter().filter(|r| r.starts_with("POST /deermuda/set ")).collect();
+    assert_eq!(sets[0], format!("POST /deermuda/set HTTP/1.1 | name=Deer&pass={TOKEN}&set=30%2C30%2C40%2C0"));
+    assert!(sets.iter().all(|r| r.len() < 200 && !r.contains("QVRS")), "{sets:#?}");
+}
+
+/// A small set file laid out like the game's (antlers 30 under 25, mask 30 under 8, pelt 40, no shapeshift).
+fn set_file() -> Vec<u8> {
+    let chunk = |tag: &[u8; 4], v: &[u8]| [&tag[..], &(v.len() as u32).to_le_bytes(), v].concat();
+    let mut body = [&b"QVRS"[..], &[0; 4]].concat();
+    for (name, rows) in [("Antlers", &[30.0f32, 25.0][..]), ("Mask", &[30.0, 8.0]), ("Skin", &[40.0]), ("Body", &[])] {
+        body.extend(chunk(b"ATTN", format!("Spell {name} Inventory\0").as_bytes()));
+        body.extend(chunk(b"ATCC", &1u32.to_le_bytes()));
+        body.extend(chunk(b"ATCN", b"Type\0"));
+        body.extend(chunk(b"ATRC", &(rows.len() as u32).to_le_bytes()));
+        for r in rows {
+            body.extend(chunk(b"ATRS", &4u32.to_le_bytes()));
+            body.extend(chunk(b"ATRD", &r.to_le_bytes()));
+        }
+        body.extend(chunk(b"CHIX", &0u32.to_le_bytes()));
+    }
+    deermuda_launcher::cgr::CgrFile::new_scrambled(body).to_bytes()
 }
 
 #[test]

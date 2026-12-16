@@ -11,8 +11,8 @@ default** puts every game file it touched back to its exact original bytes.
 > Claude Code, directed and tested by a human. Treat it as you would any early-stage code: read it before you rely
 > on it.
 
-**Status: 0.7.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
-It needs a server running **Deermuda 0.6.0 or newer** (**0.7.0** for "Start as fawn"). Play was tried with the real
+**Status: 0.8.0, early.** A small Windows program (one static exe, also meant for Wine) with a command-line twin.
+It needs a server running **Deermuda 0.6.0 or newer** (**0.7.0** for "Start as fawn", **0.8.0** for sets). Play was tried with the real
 game against a real Deermuda server on one PC (on a copy of the game folder): the game starts logged in, connects,
 and a new account ticked "Start as fawn" is drawn as a fawn. This program was called Deermuda-Client-Patcher
 (0.3-0.4) and tef-modder (0.1-0.2).
@@ -80,6 +80,23 @@ One character from each group, in this order, e.g. `AQet`. Upper and lower case 
 wrong. The line under the button shows the server's answer: changed, already yours, taken by another player (every
 symbol belongs to one account only), or that the server doesn't let players choose. The game shows the new symbol
 from your next login.
+
+### Set (your deer's spells)
+A set is the four spells your deer wears: antlers, mask, pelt and shapeshift. The game saves the spells you have
+collected in a set file, `SpellData.cgr` in its `userdata` folder, and players pass set files around. To wear one on
+a Deermuda server:
+
+1. Log in, then **Choose file...** and pick the set file (or type its path).
+2. The four lists show the file's spells, top of each stack first. What the game shows with that file is
+   preselected: the antlers and mask second from the top, the pelt and shapeshift on top. Choose another spell in a
+   list if you like (some files keep the named pelt under a castable one), or "none".
+3. **Use set**. The line under the lists shows the server's answer. Your deer wears the set from your next login (or
+   when you load the set from the server in the game's settings).
+
+The launcher only reads the file: at most 64 KB, and only the numbers of the four spell lists. It never changes the
+file, never copies it into the game and never sends it anywhere: the server gets four numbers (for example
+`30,30,40,0`). It checks them and refuses a set the game can't draw. A file that isn't a set file is refused before
+anything is sent. Older servers (before Deermuda 0.8.0) say they are too old for sets.
 
 ## The encrypted login
 The game can only send its login as plain HTTP, readable by anyone on the way. The launcher keeps it off the network:
@@ -176,9 +193,12 @@ raw Win32 via `windows-sys`.
 
 CLI (`SERVER` = host or IPv4, optionally `:port`): `deermuda-client-launcher-cli detect | status <dir> | verify
 <dir> | apply <dir> --server SERVER | restore <dir> | trust --server SERVER [--fingerprint SHA256:...] | login
---server SERVER --name ACCOUNT [--no-fawn] | logout | whoami | set-symbol --server SERVER --symbol SYMBOL | play <dir>
+--server SERVER --name ACCOUNT [--no-fawn] | logout | whoami | set-symbol --server SERVER --symbol SYMBOL | read-set
+<SpellData.cgr> | set-spells --server SERVER (--file SpellData.cgr [--layers A,M,P,S] | --values A,M,P,S) | play <dir>
 --server SERVER [--no-auto-login] | bridge --server SERVER`. `login` reads the password from the first line of standard
-input; a new account starts as a fawn unless `--no-fawn`.
+input; a new account starts as a fawn unless `--no-fawn`. `set-spells --layers` picks one spell per list, counted from
+the top (1 = top, 0 = none); without it, the set the game shows. A test reads every set file in a folder named by
+`DEERMUDA_SET_FILES` when that is set (no set files are part of the repository).
 Developer commands: `roundtrip`, `scan`, `gen-table`, `prefs`. Set `DEERMUDA_LAUNCHER_HOME` to keep the launcher's
 files in another folder (tests).
 
@@ -206,6 +226,9 @@ The saved login uses DPAPI, which Wine provides.
 - Wine.
 - A DirectPlay host given as a **name** (only IPv4 addresses were tried).
 - Whether every symbol in the ranges, and the glyph sets 2-4, draw in the game.
+- Sets were checked against a local Deermuda server: the CLI, the window (hidden) and the game's own save through
+  the bridge. Players' set files all read. Not yet seen in the game: the chosen set after the next login, and a pelt
+  with decimals (such as 9.6875) loaded from the server. The set lists were seen in dark and light mode, not opened.
 
 ## Deermuda
 The server this launcher logs you in to is Deermuda, a separate project. Its `deermuda fingerprint` command prints

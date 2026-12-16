@@ -15,11 +15,13 @@ pub struct Settings {
     /// "Start as fawn (new accounts only)": sent with a password login; the server uses it only when that login
     /// creates the account. On by default, like the server's own default.
     pub start_as_fawn: bool,
+    /// The set file (`SpellData.cgr`) chosen last, read again at start to fill the spell lists.
+    pub set_file: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { install: String::new(), server: String::new(), source_folder: String::new(), symbol: String::new(), account: String::new(), start_as_fawn: true }
+        Settings { install: String::new(), server: String::new(), source_folder: String::new(), symbol: String::new(), account: String::new(), start_as_fawn: true, set_file: String::new() }
     }
 }
 
@@ -59,6 +61,7 @@ impl Settings {
                 "symbol" => s.symbol = v,
                 "account" => s.account = v,
                 "start_as_fawn" => s.start_as_fawn = v != "0",
+                "set_file" => s.set_file = v,
                 _ => {}
             }
         }
@@ -68,13 +71,14 @@ impl Settings {
     pub fn render(&self) -> String {
         let clean = |v: &str| v.replace(['\r', '\n'], " ");
         format!(
-            "install={}\nserver={}\nsource_folder={}\nsymbol={}\naccount={}\nstart_as_fawn={}\n",
+            "install={}\nserver={}\nsource_folder={}\nsymbol={}\naccount={}\nstart_as_fawn={}\nset_file={}\n",
             clean(&self.install),
             clean(&self.server),
             clean(&self.source_folder),
             clean(&self.symbol),
             clean(&self.account),
-            if self.start_as_fawn { 1 } else { 0 }
+            if self.start_as_fawn { 1 } else { 0 },
+            clean(&self.set_file)
         )
     }
 
@@ -97,7 +101,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "2AQet".into(), account: "Deer Fawn".into(), start_as_fawn: false };
+        let s = Settings { install: r"C:\x y".into(), server: "h:81".into(), source_folder: String::new(), symbol: "2AQet".into(), account: "Deer Fawn".into(), start_as_fawn: false, set_file: r"C:\sets\Tin\SpellData.cgr".into() };
         assert_eq!(Settings::parse(&s.render()), s);
         assert_eq!(Settings::parse(&Settings { start_as_fawn: true, ..s.clone() }.render()).start_as_fawn, true);
         // settings from before 0.6.0 (no such line): on, like the server's default
@@ -105,5 +109,7 @@ mod tests {
         assert!(!s.render().contains("pass"), "no password is ever written");
         // an old settings file with the removed `offline` key still loads
         assert_eq!(Settings::parse("install=C:\\g\noffline=0\nserver=h\n").server, "h");
+        // settings from before 0.8.0: no set file
+        assert_eq!(Settings::parse("install=C:\\g\nserver=h\n").set_file, "");
     }
 }

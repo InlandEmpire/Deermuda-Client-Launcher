@@ -4,6 +4,20 @@ Versions follow [semantic versioning](https://semver.org/) (0.x: minor = behavio
 The version is set in `Cargo.toml` only; the window title, `deermuda-client-launcher-cli --version` and the exe
 manifest take it from there.
 
+## 0.8.0 - 2026-12-15
+- **Set**: wear a set (antlers, mask, pelt, shapeshift) on a Deermuda 0.8.0 server, from a set file
+  (`SpellData.cgr`) on your PC.
+  - **Choose file...** picks the file (or type its path; it is remembered).
+  - Four lists show its spells, top first, with what the game shows preselected. Choose another one per list, or
+    none.
+  - **Use set** asks the server.
+- The file is only read (at most 64 KB, only the four spell lists) and never changed, copied into the game or sent.
+  The server gets four numbers in `POST /deermuda/set`, checks them, and its answer shows under the lists.
+- An older server is reported as too old for sets.
+- CLI: `read-set <file>` lists a set file's spells. `set-spells --server SERVER --file FILE [--layers A,M,P,S]` or
+  `--values A,M,P,S` asks for a set.
+- The window is a bit taller (the set row); the log is a little shorter.
+
 ## 0.7.0 - 2026-12-15
 - **The launcher follows the Windows theme**: dark when Windows' app mode is dark, light otherwise, with the colours
   of Windows 11's own apps. The title bar, the log's scroll bar, the "?" tooltip and right-click menus follow too.
